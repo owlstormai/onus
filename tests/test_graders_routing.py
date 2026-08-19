@@ -69,9 +69,17 @@ def test_expect_label_unevaluable_when_the_labels_key_is_absent_entirely():
     assert exc.value.missing == "labels"
 
 
-def test_expect_label_rejects_an_empty_label():
+def test_expect_label_rejects_an_explicitly_empty_label():
     with pytest.raises(OnusConfigError, match="non-empty 'label'"):
-        ExpectLabel()
+        ExpectLabel(label="")
+
+
+def test_expect_label_omitted_entirely_is_a_config_error():
+    """Omission is caught by build_grader's required-parameter check."""
+    from onus.registry import build_grader
+
+    with pytest.raises(OnusConfigError, match="missing required parameter"):
+        build_grader({"grader": "expect_label"})
 
 
 def test_route_uses_expect_key_override():
@@ -92,3 +100,16 @@ def test_expect_label_uses_expect_key_override():
     obs = Observation(item_id="i", data={"labels": {"risk": "high"}})
     v = ExpectLabel(label="risk", expect_key="expected_risk")(item, obs)
     assert v.score == 1.0
+
+
+def test_expect_label_unevaluable_when_the_label_value_is_null():
+    """The system recorded the key but produced no value — an integration gap.
+
+    Scoring this as a mismatch would quietly corrupt the precision and recall
+    counts these verdicts feed.
+    """
+    item = Item(id="i", expect={"risk": "high"})
+    obs = Observation(item_id="i", data={"labels": {"risk": None}})
+    with pytest.raises(Unevaluable) as exc:
+        ExpectLabel(label="risk")(item, obs)
+    assert exc.value.missing == "labels.risk"

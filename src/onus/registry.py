@@ -90,12 +90,26 @@ def build_grader(spec: Mapping[str, Any]) -> Grader:
         raise OnusConfigError(
             f"grader {name!r} does not accept parameter(s) {unknown}; accepts {sorted(accepted)}"
         )
-    try:
-        return cls(**params)
-    except TypeError as exc:
-        # A missing required parameter, or any other __init__ arity problem. Left
-        # bare this is a TypeError, which the command line's `except OnusError`
-        # would not catch — a bad config would crash rather than exit cleanly.
+    # Check for omitted required parameters rather than catching TypeError from the
+    # call. Catching would also wrap __post_init__, so a genuine TypeError from a
+    # grader's own validation would be mislabelled as the user's config being wrong.
+    if dataclasses.is_dataclass(cls):
+        required = {
+            f.name
+            for f in dataclasses.fields(cls)
+            if f.init
+            and f.default is dataclasses.MISSING
+            and f.default_factory is dataclasses.MISSING
+        }
+    else:
+        required = {
+            p.name
+            for p in inspect.signature(cls).parameters.values()
+            if p.default is inspect.Parameter.empty
+        }
+    omitted = sorted(required - set(params))
+    if omitted:
         raise OnusConfigError(
-            f"grader {name!r} could not be constructed from {sorted(params)}: {exc}"
-        ) from exc
+            f"grader {name!r} is missing required parameter(s) {omitted}"
+        )
+    return cls(**params)

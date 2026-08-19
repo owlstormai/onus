@@ -50,11 +50,11 @@ class ExpectLabel:
     """One named label from the trace equals the item's expectation for it.
 
     `label` names the key inside the trace's `labels` mapping. `expect_key`
-    defaults to the same name, so a VitalPoint account expecting `risk: high` is
-    graded against `labels.risk` with no configuration.
+    defaults to the same name, so an account expecting `risk: high` is graded
+    against `labels.risk` with no configuration.
     """
 
-    label: str = ""
+    label: str
     expect_key: str | None = None
 
     name: ClassVar[str] = "expect_label"
@@ -62,9 +62,9 @@ class ExpectLabel:
     deterministic: ClassVar[bool] = True
 
     def __post_init__(self) -> None:
-        # The field carries a default so `build_grader`'s introspection stays
-        # uniform, but an empty label would grade every item against `labels[""]`
-        # and report every one unevaluable. Fail at config load instead.
+        # Required above, so omission is caught by build_grader. This catches the
+        # other case: an explicitly empty label, which would read `labels[""]` —
+        # absent on every item — and report a whole run unevaluable.
         if not self.label:
             raise OnusConfigError(f"{self.name} requires a non-empty 'label' parameter")
 
@@ -74,7 +74,7 @@ class ExpectLabel:
         if expected is None:
             return Verdict(self.name, item.id, None, f"item expects no {key!r}")
         labels = obs.require("labels", self.name)
-        if self.label not in labels:
+        if self.label not in labels or labels[self.label] is None:
             raise Unevaluable(item.id, self.name, f"labels.{self.label}")
         predicted = labels[self.label]
         matched = str(predicted) == str(expected)

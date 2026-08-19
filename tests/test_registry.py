@@ -192,12 +192,9 @@ def test_get_tokenizer_unknown_raises_config_error():
         get_tokenizer("nope")
 
 
-def test_build_grader_turns_a_missing_required_param_into_a_config_error():
-    """A required parameter left out of the config must not escape as TypeError.
-
-    `except OnusError` in the command line would not catch it, so an incomplete
-    config would crash with a traceback instead of exiting cleanly.
-    """
+def test_build_grader_reports_an_omitted_required_param_as_a_config_error():
+    """Checked explicitly rather than by catching TypeError, which would also wrap
+    __post_init__ and mislabel a library bug as a bad config."""
 
     @dataclass(frozen=True)
     class NeedsLabel:
@@ -210,8 +207,29 @@ def test_build_grader_turns_a_missing_required_param_into_a_config_error():
             return Verdict(self.name, item.id, 1.0, "ok")
 
     register_grader(NeedsLabel)
-    with pytest.raises(OnusConfigError, match="could not be constructed"):
+    with pytest.raises(OnusConfigError, match="missing required parameter"):
         build_grader({"grader": "needs_label"})
+
+
+def test_build_grader_does_not_swallow_a_type_error_from_post_init():
+    """A library bug must not be relabelled as the user's config being wrong."""
+
+    @dataclass(frozen=True)
+    class BrokenValidation:
+        k: int = 1
+        name: ClassVar[str] = "broken_validation"
+        reads: ClassVar[tuple[str, ...]] = ()
+        deterministic: ClassVar[bool] = True
+
+        def __post_init__(self) -> None:
+            "less than" < 1  # noqa: B015 - deliberate TypeError, simulating a grader bug
+
+        def __call__(self, item: Item, obs: Observation) -> Verdict:
+            return Verdict(self.name, item.id, 1.0, "ok")
+
+    register_grader(BrokenValidation)
+    with pytest.raises(TypeError):
+        build_grader({"grader": "broken_validation", "k": 2})
 
 
 def test_registries_are_isolated_between_tests():
