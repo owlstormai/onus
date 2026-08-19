@@ -1450,7 +1450,7 @@ def test_citation_subset_fails_on_a_doc_outside_the_supporting_set():
     item = Item(id="i", expect={"doc_ids": ["a"]})
     v = CitationSubset()(item, _obs([{"id": "a"}, {"id": "z"}]))
     assert v.score == 0.0
-    assert "z" in v.detail
+    assert "outside the supporting set: ['z']" in v.detail
 
 
 def test_citation_subset_fails_when_nothing_is_cited():
@@ -1487,7 +1487,8 @@ def test_excerpt_verbatim_partial_when_one_excerpt_is_not_a_substring():
     )
     v = ExcerptVerbatim()(item, obs)
     assert v.score == 0.5
-    assert "b" in v.detail
+    # NB: "b" alone is a substring of "verbatim", so assert the real shape.
+    assert "not found in source: ['b']" in v.detail
 
 
 def test_excerpt_verbatim_skips_when_item_does_not_ask_for_it():
@@ -1533,6 +1534,40 @@ def test_claim_support_mean_unevaluable_when_support_absent():
 def test_claim_support_mean_with_no_citations_scores_zero():
     item = Item(id="i", expect={"grounded": True})
     assert ClaimSupportMean()(item, _obs([])).score == 0.0
+
+
+def test_citation_subset_unevaluable_when_a_citation_has_no_id():
+    """An id-less citation cannot be checked, and None would crash the sort."""
+    item = Item(id="i", expect={"doc_ids": ["a"]})
+    with pytest.raises(Unevaluable) as exc:
+        CitationSubset()(item, _obs([{"id": "a"}, {"excerpt": "no id here"}]))
+    assert exc.value.missing == "citations[1].id"
+
+
+def test_citation_subset_coerces_ids_to_strings():
+    """A golden set is YAML and a trace is JSON; 7 and "7" are the same document."""
+    item = Item(id="i", expect={"doc_ids": [7]})
+    assert CitationSubset()(item, _obs([{"id": "7"}])).score == 1.0
+
+
+def test_claim_support_mean_rejects_a_non_numeric_support():
+    item = Item(id="i", expect={"grounded": True})
+    with pytest.raises(Unevaluable, match="not a number"):
+        ClaimSupportMean()(item, _obs([{"id": "a", "support": "high"}]))
+
+
+def test_claim_support_mean_rejects_a_support_above_one():
+    """Left unchecked the mean exceeds 1.0 and Verdict raises ValueError, which the
+    command line's OnusError handler would not catch."""
+    item = Item(id="i", expect={"grounded": True})
+    with pytest.raises(Unevaluable, match=r"outside \[0.0, 1.0\]"):
+        ClaimSupportMean()(item, _obs([{"id": "a", "support": 1.5}]))
+
+
+def test_claim_support_mean_rejects_a_negative_support():
+    item = Item(id="i", expect={"grounded": True})
+    with pytest.raises(Unevaluable, match=r"outside \[0.0, 1.0\]"):
+        ClaimSupportMean()(item, _obs([{"id": "a", "support": -0.1}]))
 
 
 def test_all_citation_graders_are_deterministic():
@@ -1587,12 +1622,19 @@ class CitationSubset:
     deterministic: ClassVar[bool] = True
 
     def __call__(self, item: Item, obs: Observation) -> Verdict:
-        expected = set(item.expect.get(self.expect_key) or [])
+        expected = {str(d) for d in item.expect.get(self.expect_key) or []}
         if not expected:
             return Verdict(self.name, item.id, None, "item expects no supporting documents")
-        cited = [c.get("id") for c in _citations(obs, self.name)]
-        if not cited:
+        citations = _citations(obs, self.name)
+        if not citations:
             return Verdict(self.name, item.id, 0.0, "no citations in answer")
+        cited = []
+        for i, c in enumerate(citations):
+            # An id-less citation cannot be checked against the supporting set, and
+            # letting None through would crash `sorted` on a mixed None/str set.
+            if c.get("id") is None:
+                raise Unevaluable(item.id, self.name, f"citations[{i}].id")
+            cited.append(str(c["id"]))
         extra = sorted({c for c in cited if c not in expected})
         if extra:
             return Verdict(
@@ -1663,9 +1705,27 @@ class ClaimSupportMean:
             return Verdict(self.name, item.id, 0.0, "no citations to score")
         supports: list[float] = []
         for i, c in enumerate(citations):
+            where = f"citations[{i}].support"
             if "support" not in c or c["support"] is None:
-                raise Unevaluable(item.id, self.name, f"citations[{i}].support")
-            supports.append(float(c["support"]))
+                raise Unevaluable(item.id, self.name, where)
+            try:
+                support = float(c["support"])
+            except (TypeError, ValueError) as exc:
+                raise Unevaluable(
+                    item.id, self.name, where,
+                    message=f"item {item.id!r}: {where} is {c['support']!r}, not a number",
+                ) from exc
+            if not 0.0 <= support <= 1.0:
+                # A mean above 1.0 would trip Verdict's own range check and surface
+                # as a ValueError, which the command line would not catch.
+                raise Unevaluable(
+                    item.id, self.name, where,
+                    message=(
+                        f"item {item.id!r}: {where} is {support}, outside [0.0, 1.0]. "
+                        "Support scores must be normalised by the system that records them."
+                    ),
+                )
+            supports.append(support)
         score = sum(supports) / len(supports)
         return Verdict(
             self.name, item.id, score, f"mean support {score:.4f} over {len(supports)} claims"
@@ -1687,7 +1747,7 @@ __all__ = ["citation", "retrieval", "routing"]
 - [ ] **Step 5: Run to verify it passes**
 
 Run: `uv run pytest tests/test_graders_citation.py -v`
-Expected: PASS, 15 tests
+Expected: PASS, 20 tests
 
 - [ ] **Step 6: Commit**
 
