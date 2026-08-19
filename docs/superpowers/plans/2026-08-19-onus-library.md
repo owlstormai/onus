@@ -4192,6 +4192,23 @@ def test_grade_exits_one_on_a_gate_failure(tmp_path):
     assert code == 1
 
 
+def test_grade_exits_two_on_a_bad_loader_arg(tmp_path):
+    """A typo'd loader_args key is a TypeError from the call, not an OnusError."""
+    cfg = tmp_path / "typo.yaml"
+    cfg.write_text(
+        (FIXTURES / "onus.yaml").read_text().replace(
+            "  path: tests/fixtures/items.yaml", "  pathh: tests/fixtures/items.yaml"
+        )
+    )
+    code = main([
+        "grade",
+        "--config", str(cfg),
+        "--trace", str(FIXTURES / "trace.jsonl"),
+        "--out", str(tmp_path / "out"),
+    ])
+    assert code == 2
+
+
 def test_grade_exits_two_on_a_config_error(tmp_path):
     bad_cfg = tmp_path / "bad.yaml"
     bad_cfg.write_text("loader: yaml\nloader_args: {}\ngraders: []\nmetrics: {}\ngates: {}\n")
@@ -4313,7 +4330,17 @@ EXIT_OK, EXIT_GATE_FAILED, EXIT_BROKEN = 0, 1, 2
 
 def _load_items(config: Config) -> list[Item]:
     loader = get_loader(config.loader)
-    return list(loader(**config.loader_args))
+    try:
+        return list(loader(**config.loader_args))
+    except TypeError as exc:
+        # A typo'd key in `loader_args` — `pathh` for `path` — is a TypeError from
+        # the call itself, which `except OnusError` would not catch. Note this
+        # cannot mask a TypeError raised *inside* a loader, because both shipped
+        # loaders raise OnusConfigError for every malformed-input case.
+        raise OnusConfigError(
+            f"loader {config.loader!r} rejected loader_args "
+            f"{sorted(config.loader_args)}: {exc}"
+        ) from exc
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -4416,7 +4443,7 @@ if __name__ == "__main__":
 - [ ] **Step 5: Run to verify it passes**
 
 Run: `uv run pytest tests/test_cli.py -v`
-Expected: PASS, 10 tests
+Expected: PASS, 11 tests
 
 - [ ] **Step 6: Run the whole suite**
 
@@ -4744,7 +4771,7 @@ Register it in `main`:
 - [ ] **Step 8: Run to verify it passes**
 
 Run: `uv run pytest tests/test_cli.py -v`
-Expected: PASS, 13 tests
+Expected: PASS, 14 tests
 
 - [ ] **Step 9: Commit**
 
