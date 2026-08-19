@@ -95,3 +95,20 @@ def test_load_jsonl_items_reports_line_number_on_bad_json(tmp_path):
     path.write_text('{"id": "a", "expect": {}}\nnot json\n')
     with pytest.raises(OnusConfigError, match="line 2"):
         list(load_jsonl_items(path))
+
+
+def test_load_yaml_items_missing_file_is_a_config_error(tmp_path):
+    with pytest.raises(OnusConfigError, match="cannot read golden set"):
+        list(load_yaml_items(tmp_path / "absent.yaml"))
+
+
+def test_load_yaml_items_malformed_yaml_is_a_config_error(tmp_path):
+    path = tmp_path / "items.yaml"
+    path.write_text("items: [unclosed\n")
+    with pytest.raises(OnusConfigError, match="invalid YAML"):
+        list(load_yaml_items(path))
+
+
+def test_load_jsonl_items_missing_file_is_a_config_error(tmp_path):
+    with pytest.raises(OnusConfigError, match="cannot read golden set"):
+        list(load_jsonl_items(tmp_path / "absent.jsonl"))

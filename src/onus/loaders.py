@@ -4,10 +4,10 @@ These read Onus's own plain shapes. A consumer whose golden set has a different
 shape registers a short loader of its own rather than editing the golden set — see
 `register_loader`.
 
-Both loaders are generators, so validation errors surface during iteration rather
-than at call time. Every caller materializes with `list(...)` before grading starts,
-so a bad golden set still fails before any metric is computed — which is the
-property that matters. Streaming keeps a 300-item set from being built twice.
+Both loaders are generators because the shape is simpler, not for memory
+efficiency — `read_text` already loads the whole file. The fail-fast property, that
+a bad golden set fails before any metric is computed, depends on every caller
+materialising with `list(...)`; the loader does not enforce it on its own.
 """
 
 from __future__ import annotations
@@ -16,8 +16,7 @@ import json
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
-import yaml
-
+from onus.files import read_text, read_yaml
 from onus.registry import register_loader
 from onus.types import Item, OnusConfigError
 
@@ -43,21 +42,25 @@ def _item_from_mapping(raw: Any, where: str, seen: set[str]) -> Item:
 @register_loader("yaml")
 def load_yaml_items(path: str | Path, root: str = "items") -> Iterator[Item]:
     path = Path(path)
-    raw = yaml.safe_load(path.read_text())
-    if not isinstance(raw, Mapping) or not isinstance(raw.get(root), list):
+    raw = read_yaml(path, "golden set")
+    if not isinstance(raw, Mapping):
         raise OnusConfigError(
-            f"{path}: expected a mapping with a list under {root!r}"
+            f"{path}: expected a mapping at the top level, got {type(raw).__name__}"
         )
+    entries = raw.get(root)
+    if not isinstance(entries, list):
+        found = type(entries).__name__ if root in raw else "nothing"
+        raise OnusConfigError(f"{path}: expected a list under {root!r}, got {found}")
     seen: set[str] = set()
-    for i, entry in enumerate(raw[root]):
-        yield _item_from_mapping(entry, f"{path}:{root}[{i}]", seen)
+    for i, entry in enumerate(entries):
+        yield _item_from_mapping(entry, f"{path}: {root}[{i}]", seen)
 
 
 @register_loader("jsonl")
 def load_jsonl_items(path: str | Path) -> Iterator[Item]:
     path = Path(path)
     seen: set[str] = set()
-    for lineno, line in enumerate(path.read_text().splitlines(), start=1):
+    for lineno, line in enumerate(read_text(path, "golden set").splitlines(), start=1):
         if not line.strip():
             continue
         try:
