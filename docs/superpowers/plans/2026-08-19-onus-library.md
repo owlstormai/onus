@@ -1080,6 +1080,30 @@ def test_reciprocal_rank_absent_scores_zero():
     assert ReciprocalRank(k=5)(item, _obs(["a", "b"])).score == 0.0
 
 
+def test_recall_deduplicates_expected_documents():
+    """A duplicated expectation must not inflate the score.
+
+    Counted naively, ["a", "a", "b"] against a retrieval of ["a"] scores 2/3,
+    because the duplicate lands on both sides of the fraction. Distinct-document
+    recall is 1/2.
+    """
+    item = Item(id="i", expect={"doc_ids": ["a", "a", "b"]})
+    v = RecallAtK(k=5)(item, _obs(["a"]))
+    assert v.score == 0.5
+    assert "1/2" in v.detail
+
+
+def test_recall_coerces_ids_to_strings():
+    """A golden set is YAML and a trace is JSON; 7 and "7" are the same document."""
+    item = Item(id="i", expect={"doc_ids": [7]})
+    assert RecallAtK(k=5)(item, _obs(["7"])).score == 1.0
+
+
+def test_reciprocal_rank_coerces_ids_to_strings():
+    item = Item(id="i", expect={"doc_ids": [7]})
+    assert ReciprocalRank(k=5)(item, _obs(["7"])).score == 1.0
+
+
 def test_graders_declare_themselves_deterministic():
     assert RecallAtK.deterministic is True
     assert ReciprocalRank.deterministic is True
@@ -1127,10 +1151,14 @@ class RecallAtK:
     deterministic: ClassVar[bool] = True
 
     def __call__(self, item: Item, obs: Observation) -> Verdict:
-        expected = list(item.expect.get(_EXPECT_KEY) or [])
+        # Deduplicated, order preserved. A golden set with an accidental duplicate
+        # would otherwise inflate the score: ["a", "a", "b"] against a retrieval of
+        # ["a"] counts the duplicate on both sides of the fraction and reports 2/3
+        # where distinct-document recall is 1/2.
+        expected = list(dict.fromkeys(str(d) for d in item.expect.get(_EXPECT_KEY) or []))
         if not expected:
             return Verdict(self.name, item.id, None, "item expects no documents")
-        got = list(obs.require("retrieved_ids", self.name))[: self.k]
+        got = [str(d) for d in obs.require("retrieved_ids", self.name)][: self.k]
         hits = [d for d in expected if d in got]
         missing = [d for d in expected if d not in got]
         score = len(hits) / len(expected)
@@ -1153,10 +1181,10 @@ class ReciprocalRank:
     deterministic: ClassVar[bool] = True
 
     def __call__(self, item: Item, obs: Observation) -> Verdict:
-        expected = set(item.expect.get(_EXPECT_KEY) or [])
+        expected = {str(d) for d in item.expect.get(_EXPECT_KEY) or []}
         if not expected:
             return Verdict(self.name, item.id, None, "item expects no documents")
-        got = list(obs.require("retrieved_ids", self.name))[: self.k]
+        got = [str(d) for d in obs.require("retrieved_ids", self.name)][: self.k]
         rank = next((i for i, d in enumerate(got, start=1) if d in expected), None)
         if rank is None:
             return Verdict(self.name, item.id, 0.0, f"no expected doc in top-{self.k}")
@@ -1176,7 +1204,7 @@ __all__ = ["retrieval"]
 - [ ] **Step 5: Run to verify it passes**
 
 Run: `uv run pytest tests/test_graders_retrieval.py -v`
-Expected: PASS, 14 tests
+Expected: PASS, 17 tests
 
 - [ ] **Step 6: Commit**
 
