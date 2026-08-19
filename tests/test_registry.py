@@ -192,6 +192,28 @@ def test_get_tokenizer_unknown_raises_config_error():
         get_tokenizer("nope")
 
 
+def test_build_grader_turns_a_missing_required_param_into_a_config_error():
+    """A required parameter left out of the config must not escape as TypeError.
+
+    `except OnusError` in the command line would not catch it, so an incomplete
+    config would crash with a traceback instead of exiting cleanly.
+    """
+
+    @dataclass(frozen=True)
+    class NeedsLabel:
+        label: str
+        name: ClassVar[str] = "needs_label"
+        reads: ClassVar[tuple[str, ...]] = ()
+        deterministic: ClassVar[bool] = True
+
+        def __call__(self, item: Item, obs: Observation) -> Verdict:
+            return Verdict(self.name, item.id, 1.0, "ok")
+
+    register_grader(NeedsLabel)
+    with pytest.raises(OnusConfigError, match="could not be constructed"):
+        build_grader({"grader": "needs_label"})
+
+
 def test_registries_are_isolated_between_tests():
     """Proves the autouse fixture works: the previous tests' entries are gone."""
     assert "loader_under_test" not in registry.LOADERS

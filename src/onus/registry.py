@@ -90,4 +90,12 @@ def build_grader(spec: Mapping[str, Any]) -> Grader:
         raise OnusConfigError(
             f"grader {name!r} does not accept parameter(s) {unknown}; accepts {sorted(accepted)}"
         )
-    return cls(**params)
+    try:
+        return cls(**params)
+    except TypeError as exc:
+        # A missing required parameter, or any other __init__ arity problem. Left
+        # bare this is a TypeError, which the command line's `except OnusError`
+        # would not catch — a bad config would crash rather than exit cleanly.
+        raise OnusConfigError(
+            f"grader {name!r} could not be constructed from {sorted(params)}: {exc}"
+        ) from exc
