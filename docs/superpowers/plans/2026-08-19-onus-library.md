@@ -949,7 +949,47 @@ git commit -m "feat: default yaml and jsonl golden-set loaders"
 
 **Files:**
 - Create: `src/onus/graders/__init__.py`, `src/onus/graders/retrieval.py`
-- Test: `tests/test_graders_retrieval.py`
+- Test: `tests/test_graders_retrieval.py`, `tests/test_loaders.py`
+
+- [ ] **Step 0: Pin each of the loader's root-check branches**
+
+Task 4's review noted that splitting the root check produced three distinguishable
+messages while the one test covering them still asserted only the substring
+`'items'` — so it would pass whichever branch fired, or if the branches were merged
+back. Replace `test_load_yaml_items_rejects_wrong_root` in `tests/test_loaders.py`
+with three tests, one per branch:
+
+```python
+def test_load_yaml_items_rejects_an_absent_root_key(tmp_path):
+    path = tmp_path / "items.yaml"
+    path.write_text("questions: []\n")
+    with pytest.raises(OnusConfigError, match="expected a list under 'items', got nothing"):
+        list(load_yaml_items(path))
+
+
+def test_load_yaml_items_rejects_a_root_key_that_is_not_a_list(tmp_path):
+    path = tmp_path / "items.yaml"
+    path.write_text("items: 5\n")
+    with pytest.raises(OnusConfigError, match="expected a list under 'items', got int"):
+        list(load_yaml_items(path))
+
+
+def test_load_yaml_items_rejects_a_non_mapping_top_level(tmp_path):
+    path = tmp_path / "items.yaml"
+    path.write_text("- just a list\n")
+    with pytest.raises(OnusConfigError, match="expected a mapping at the top level, got list"):
+        list(load_yaml_items(path))
+
+
+def test_load_yaml_items_rejects_an_empty_file(tmp_path):
+    path = tmp_path / "items.yaml"
+    path.write_text("")
+    with pytest.raises(OnusConfigError, match="expected a mapping at the top level, got NoneType"):
+        list(load_yaml_items(path))
+```
+
+Run `uv run pytest tests/test_loaders.py -v` — expect 16 passing (13 minus the
+replaced test, plus these four).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -2588,6 +2628,20 @@ git commit -m "feat: zero-tolerance count grader"
 - Create: `src/onus/metrics.py`
 - Test: `tests/test_metrics.py`
 
+> **Amended during execution.** Two corrections to the original design. First, an
+> unknown aggregation and a missing `positive` class now raise `OnusConfigError`
+> rather than `EmptyMetric` — they are misconfigured metrics, not empty denominators,
+> and using the wrong error type in a library whose thesis is precise failure
+> reporting is its own defect. Second, and more consequentially, `aggregate` raising
+> `EmptyMetric` aborts the whole run, so a single undefined metric hid every other
+> result: when a system stops abstaining, `abstention_precision` has no predicted
+> positives, and raising there would mask the far more informative
+> `abstention_recall` collapse *and* misreport a quality regression with the exit code
+> reserved for misconfiguration. Task 14 now computes every metric before judging any
+> gate, records an undefined metric as `None` with its reason, and **fails any gate
+> over an undefined metric** — treating "no data" as a pass is precisely the vacuous
+> green this library exists to prevent.
+
 - [ ] **Step 1: Write the failing tests**
 
 `tests/test_metrics.py`:
@@ -2596,7 +2650,7 @@ git commit -m "feat: zero-tolerance count grader"
 import pytest
 
 from onus.metrics import AGGREGATIONS, aggregate
-from onus.types import EmptyMetric, Verdict
+from onus.types import EmptyMetric, OnusConfigError, Verdict
 
 
 def _v(score, predicted=None, expected=None, value=None):
@@ -2662,7 +2716,8 @@ def test_recall_with_no_expected_positives_is_an_error():
 
 
 def test_precision_requires_a_positive_class():
-    with pytest.raises(EmptyMetric, match="requires a 'positive'"):
+    """A misconfigured metric, not an empty denominator."""
+    with pytest.raises(OnusConfigError, match="requires a 'positive'"):
         aggregate("m", "precision", [_v(1.0, predicted="a", expected="a")])
 
 
@@ -2671,8 +2726,8 @@ def test_sum_requires_values():
         aggregate("m", "sum", [_v(1.0)])
 
 
-def test_unknown_aggregation_is_an_error():
-    with pytest.raises(EmptyMetric, match="unknown aggregation"):
+def test_unknown_aggregation_is_a_config_error():
+    with pytest.raises(OnusConfigError, match="unknown aggregation"):
         aggregate("m", "median", [_v(1.0)])
 
 
@@ -2698,7 +2753,7 @@ from __future__ import annotations
 
 from typing import Sequence
 
-from onus.types import EmptyMetric, Verdict
+from onus.types import EmptyMetric, OnusConfigError, Verdict
 
 AGGREGATIONS = ("mean", "rate", "precision", "recall", "sum")
 
@@ -2721,7 +2776,11 @@ def aggregate(
     positive: str | None = None,
 ) -> float:
     if aggregation not in AGGREGATIONS:
-        raise EmptyMetric(metric, f"unknown aggregation {aggregation!r}; expected one of {AGGREGATIONS}")
+        # Not an empty denominator — a misconfigured metric. Config validation
+        # normally catches this first; this guards the library's own API.
+        raise OnusConfigError(
+            f"metric {metric!r}: unknown aggregation {aggregation!r}; expected one of {AGGREGATIONS}"
+        )
 
     if aggregation == "sum":
         valued = [v.value for v in verdicts if v.value is not None]
@@ -2738,7 +2797,9 @@ def aggregate(
         return sum(1 for v in scored if v.score >= 1.0) / len(scored)
 
     if positive is None:
-        raise EmptyMetric(metric, f"aggregation {aggregation!r} requires a 'positive' class")
+        raise OnusConfigError(
+            f"metric {metric!r}: aggregation {aggregation!r} requires a 'positive' class"
+        )
 
     if aggregation == "precision":
         predicted = [v for v in scored if v.labels.get("predicted") == positive]
@@ -3386,17 +3447,18 @@ from typing import Mapping, Sequence
 from onus.config import Config
 from onus.files import read_text
 from onus.metrics import aggregate
-from onus.types import Item, Observation, Unevaluable, Verdict
+from onus.types import EmptyMetric, Item, Observation, Unevaluable, Verdict
 
 
 @dataclass(frozen=True)
 class GradeReport:
-    metrics: Mapping[str, float]
+    metrics: Mapping[str, float | None]
     gate_failures: tuple[str, ...]
     verdicts: tuple[Verdict, ...]
     counts: Mapping[str, Mapping[str, int]]
     n_items: int = 0
     errors: tuple[str, ...] = field(default_factory=tuple)
+    undefined: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def passed(self) -> bool:
@@ -3461,19 +3523,41 @@ def grade(
             verdicts.append(verdict)
             by_label[label].append(verdict)
 
-    metrics: dict[str, float] = {}
+    # Every metric is computed before any gate is judged. An undefined metric must
+    # not abort the run: if a system stops abstaining, `abstention_precision` has no
+    # predicted positives, and raising there would hide the far more informative
+    # `abstention_recall` collapse behind an "empty denominator" message — and would
+    # report a quality regression with the exit code reserved for misconfiguration.
+    metrics: dict[str, float | None] = {}
+    undefined: dict[str, str] = {}
     for spec in config.metrics:
-        metrics[spec.name] = aggregate(
-            spec.name, spec.aggregate, by_label[spec.source], positive=spec.positive
-        )
+        try:
+            metrics[spec.name] = aggregate(
+                spec.name, spec.aggregate, by_label[spec.source], positive=spec.positive
+            )
+        except EmptyMetric as exc:
+            metrics[spec.name] = None
+            undefined[spec.name] = exc.reason
 
     failures: list[str] = []
     for gate in config.gates:
         value = metrics[gate.metric]
+        if value is None:
+            # A gate over an undefined metric fails. It is not satisfied, and
+            # treating "no data" as a pass is exactly the vacuous green this
+            # library exists to prevent.
+            failures.append(f"{gate.metric}: undefined — {undefined[gate.metric]}")
+            continue
         if gate.zero_tolerance:
             if value != 0.0:
                 failures.append(f"{gate.metric}: {value:g} is not zero (zero-tolerance gate)")
             control = metrics[gate.positive_control]
+            if control is None:
+                failures.append(
+                    f"{gate.metric}: positive control {gate.positive_control} is "
+                    f"undefined — {undefined[gate.positive_control]}"
+                )
+                continue
             if control < 1.0:
                 failures.append(
                     f"{gate.metric}: positive control {gate.positive_control} is "
@@ -3499,6 +3583,7 @@ def grade(
         counts=counts,
         n_items=len(selected),
         errors=tuple(errors),
+        undefined=undefined,
     )
 ```
 
