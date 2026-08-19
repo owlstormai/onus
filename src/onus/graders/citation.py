@@ -1,0 +1,161 @@
+"""Three citation graders that measure three different things.
+
+The consumer repositories each ship something called "faithfulness" and each means
+something else by it. Onus names them apart:
+
+  citation_subset      cited documents lie inside the expected supporting set
+  excerpt_verbatim     each quoted excerpt is a literal substring of its source
+  claim_support_mean   mean of the per-claim support scores the system recorded
+
+Onus ships no grader named `faithfulness`. Collapsing these three is how a harness
+starts lying about what it verified.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, ClassVar, Mapping, Sequence
+
+from onus.graders._shared import expected_ids
+from onus.registry import register_grader
+from onus.types import Item, Observation, Unevaluable, Verdict
+
+
+def _citations(obs: Observation, grader: str) -> Sequence[Mapping[str, Any]]:
+    raw = obs.require("citations", grader)
+    # A str is iterable, so without this a trace recording `citations: "doc-1"`
+    # would iterate characters and grade five phantom citations.
+    if not isinstance(raw, (list, tuple)):
+        raise Unevaluable.malformed_trace(
+            f"item {obs.item_id!r}: 'citations' must be a list, "
+            f"got {type(raw).__name__} {raw!r}"
+        )
+    for i, entry in enumerate(raw):
+        if not isinstance(entry, Mapping):
+            raise Unevaluable.malformed_trace(
+                f"item {obs.item_id!r}: citations[{i}] must be a mapping, "
+                f"got {type(entry).__name__}"
+            )
+    return list(raw)
+
+
+@register_grader
+@dataclass(frozen=True)
+class CitationSubset:
+    """Every cited document id lies within the item's expected supporting set."""
+
+    expect_key: str = "doc_ids"
+
+    name: ClassVar[str] = "citation_subset"
+    reads: ClassVar[tuple[str, ...]] = ("citations",)
+    deterministic: ClassVar[bool] = True
+
+    def __call__(self, item: Item, obs: Observation) -> Verdict:
+        expected = set(expected_ids(item, self.expect_key))
+        if not expected:
+            return Verdict(self.name, item.id, None, "item expects no supporting documents")
+        citations = _citations(obs, self.name)
+        if not citations:
+            return Verdict(self.name, item.id, 0.0, "no citations in answer")
+        cited = []
+        for i, c in enumerate(citations):
+            # An id-less citation cannot be checked against the supporting set, and
+            # letting None through would crash `sorted` on a mixed None/str set.
+            if c.get("id") is None:
+                raise Unevaluable(item.id, self.name, f"citations[{i}].id")
+            cited.append(str(c["id"]))
+        extra = sorted({c for c in cited if c not in expected})
+        if extra:
+            return Verdict(
+                self.name, item.id, 0.0, f"cited documents outside the supporting set: {extra}"
+            )
+        return Verdict(
+            self.name, item.id, 1.0, f"cited {sorted(set(cited))} within the supporting set"
+        )
+
+
+@register_grader
+@dataclass(frozen=True)
+class ExcerptVerbatim:
+    """Fraction of citations whose excerpt is a literal substring of its source text.
+
+    The strongest available check: it requires no model and no judgement. Either
+    the quoted words are in the document or they are not.
+    """
+
+    expect_key: str = "verify_excerpts"
+
+    name: ClassVar[str] = "excerpt_verbatim"
+    reads: ClassVar[tuple[str, ...]] = ("citations",)
+    deterministic: ClassVar[bool] = True
+
+    def __call__(self, item: Item, obs: Observation) -> Verdict:
+        if not item.expect.get(self.expect_key):
+            return Verdict(self.name, item.id, None, "item does not ask for excerpt checking")
+        citations = _citations(obs, self.name)
+        if not citations:
+            return Verdict(self.name, item.id, 0.0, "no citations to verify")
+        bad: list[Any] = []
+        for i, c in enumerate(citations):
+            if "excerpt" not in c or c["excerpt"] is None:
+                raise Unevaluable(item.id, self.name, f"citations[{i}].excerpt")
+            if "source_text" not in c or c["source_text"] is None:
+                raise Unevaluable(item.id, self.name, f"citations[{i}].source_text")
+            if c["excerpt"] not in c["source_text"]:
+                bad.append(c.get("id", i))
+        score = (len(citations) - len(bad)) / len(citations)
+        detail = (
+            f"{len(citations) - len(bad)}/{len(citations)} excerpts verbatim"
+            + (f"; not found in source: {bad}" if bad else "")
+        )
+        return Verdict(self.name, item.id, score, detail)
+
+
+@register_grader
+@dataclass(frozen=True)
+class ClaimSupportMean:
+    """Mean of the per-claim support scores the system recorded on its citations.
+
+    Onus does not compute support here — the system owns its scoring function and
+    records the result. See `lexical_containment` for a grader that computes one.
+    """
+
+    expect_key: str = "grounded"
+
+    name: ClassVar[str] = "claim_support_mean"
+    reads: ClassVar[tuple[str, ...]] = ("citations",)
+    deterministic: ClassVar[bool] = True
+
+    def __call__(self, item: Item, obs: Observation) -> Verdict:
+        if not item.expect.get(self.expect_key):
+            return Verdict(self.name, item.id, None, "item is not expected to be grounded")
+        citations = _citations(obs, self.name)
+        if not citations:
+            return Verdict(self.name, item.id, 0.0, "no citations to score")
+        supports: list[float] = []
+        for i, c in enumerate(citations):
+            where = f"citations[{i}].support"
+            if "support" not in c or c["support"] is None:
+                raise Unevaluable(item.id, self.name, where)
+            try:
+                support = float(c["support"])
+            except (TypeError, ValueError) as exc:
+                raise Unevaluable(
+                    item.id, self.name, where,
+                    message=f"item {item.id!r}: {where} is {c['support']!r}, not a number",
+                ) from exc
+            if not 0.0 <= support <= 1.0:
+                # A mean above 1.0 would trip Verdict's own range check and surface
+                # as a ValueError, which the command line would not catch.
+                raise Unevaluable(
+                    item.id, self.name, where,
+                    message=(
+                        f"item {item.id!r}: {where} is {support}, outside [0.0, 1.0]. "
+                        "Support scores must be normalised by the system that records them."
+                    ),
+                )
+            supports.append(support)
+        score = sum(supports) / len(supports)
+        return Verdict(
+            self.name, item.id, score, f"mean support {score:.4f} over {len(supports)} claims"
+        )
