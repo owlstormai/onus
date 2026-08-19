@@ -1821,7 +1821,7 @@ Expected: FAIL — `ModuleNotFoundError: No module named 'onus.graders.citation'
 - [ ] **Step 3: Write `src/onus/graders/citation.py`**
 
 ```python
-"""Three citation graders that measure three different things.
+"""Four citation graders that measure four different things.
 
 The consumer repositories each ship something called "faithfulness" and each means
 something else by it. Onus names them apart:
@@ -1829,6 +1829,8 @@ something else by it. Onus names them apart:
   citation_subset      cited documents lie inside the expected supporting set
   excerpt_verbatim     each quoted excerpt is a literal substring of its source
   claim_support_mean   mean of the per-claim support scores the system recorded
+  lexical_containment  fraction of each claim's tokens found in its cited evidence,
+                       computed by Onus rather than reported by the system
 
 Onus ships no grader named `faithfulness`. Collapsing these three is how a harness
 starts lying about what it verified.
@@ -2062,12 +2064,23 @@ import re
 
 from onus.registry import register_tokenizer
 
-_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
+_TOKEN_RE = re.compile(r"\w+")
 
 
 @register_tokenizer("simple")
 def simple_tokens(text: str) -> set[str]:
-    """Lowercased alphanumeric runs of length two or more. No stopword list."""
+    """Lowercased word tokens of length two or more. Unicode-aware.
+
+    Deliberately plain: no stopword list, no stemming, no morphology folding. That
+    is what makes it a safe default rather than a good one — a consumer whose own
+    harness folds `tiered` to `tier` must register that tokenizer to reproduce its
+    numbers, and a plain default makes the difference visible instead of guessing.
+
+    `\\w+` rather than `[A-Za-z0-9]+` because the ASCII form mangled text rather
+    than merely limiting it: it truncated `café` to `caf`, which can spuriously
+    match an unrelated word, and split `naïve` into `na` and `ve`, inflating the
+    containment denominator with fragments of a single word.
+    """
     return {t for t in _TOKEN_RE.findall(text.lower()) if len(t) > 1}
 ```
 
@@ -2200,24 +2213,29 @@ class LexicalContainment:
         if not citations:
             return Verdict(self.name, item.id, 0.0, "no citations to score")
         scores: list[float] = []
+        empty = 0
         for i, c in enumerate(citations):
             for key in ("claim", "source_text"):
                 if key not in c or c[key] is None:
                     raise Unevaluable(item.id, self.name, f"citations[{i}].{key}")
             claim_tokens = tokenize(str(c["claim"]))
             if not claim_tokens:
+                # Scored, not skipped, and not fatal. Excluding it would let a system
+                # shrink its own denominator by emitting claims that tokenize to
+                # nothing; raising would make one unparseable claim abort the run.
+                empty += 1
                 scores.append(0.0)
                 continue
             evidence_tokens = tokenize(str(c["source_text"]))
             scores.append(len(claim_tokens & evidence_tokens) / len(claim_tokens))
         score = sum(scores) / len(scores)
-        return Verdict(
-            self.name,
-            item.id,
-            score,
+        detail = (
             f"mean containment {score:.4f} over {len(scores)} claims "
-            f"(tokenizer {self.tokenizer!r})",
+            f"(tokenizer {self.tokenizer!r})"
         )
+        if empty:
+            detail += f"; {empty} had no tokenizable text and scored 0"
+        return Verdict(self.name, item.id, score, detail)
 ```
 
 - [ ] **Step 8: Import the tokenizer module so `simple` is always registered**
