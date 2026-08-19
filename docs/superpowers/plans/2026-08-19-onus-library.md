@@ -961,7 +961,7 @@ def test_recall_partial_hit():
     v = RecallAtK(k=5)(item, _obs(["a", "z"]))
     assert v.score == 0.5
     assert v.status == "fail"
-    assert "b" in v.detail
+    assert "missing ['b']" in v.detail, "the detail must name which document was missed"
 
 
 def test_recall_honours_k_cutoff():
@@ -1009,6 +1009,13 @@ def test_reciprocal_rank_uses_earliest_expected_id():
     item = Item(id="i", expect={"doc_ids": ["c", "b"]})
     v = ReciprocalRank(k=5)(item, _obs(["a", "b", "c"]))
     assert v.score == pytest.approx(0.5)
+
+
+def test_reciprocal_rank_honours_k_cutoff():
+    """A hit below the cutoff is not a hit. Without this, k is silently ignored."""
+    item = Item(id="i", expect={"doc_ids": ["c"]})
+    v = ReciprocalRank(k=2)(item, _obs(["a", "b", "c"]))
+    assert v.score == 0.0
 
 
 def test_reciprocal_rank_absent_scores_zero():
@@ -1112,7 +1119,7 @@ __all__ = ["retrieval"]
 - [ ] **Step 5: Run to verify it passes**
 
 Run: `uv run pytest tests/test_graders_retrieval.py -v`
-Expected: PASS, 13 tests
+Expected: PASS, 14 tests
 
 - [ ] **Step 6: Commit**
 
