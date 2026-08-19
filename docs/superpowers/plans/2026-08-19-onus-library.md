@@ -3044,6 +3044,23 @@ def test_positive_control_may_not_be_the_gated_metric_itself(tmp_path):
         load_config(_write(tmp_path, text))
 
 
+def test_a_non_numeric_floor_is_rejected(tmp_path):
+    """A bare ValueError from float() would escape the CLI's OnusError handler."""
+    text = BASE.replace("{floor: 0.85}", "{floor: high}")
+    with pytest.raises(OnusConfigError, match="is not a number"):
+        load_config(_write(tmp_path, text))
+
+
+def test_a_positive_control_on_a_floor_gate_is_rejected(tmp_path):
+    """Silently ignoring it would leave the author believing they had a control."""
+    text = BASE.replace(
+        "  recall_at_5: {floor: 0.85}",
+        "  recall_at_5: {floor: 0.85, positive_control: abstention_recall}",
+    )
+    with pytest.raises(OnusConfigError, match="not a zero-tolerance gate"):
+        load_config(_write(tmp_path, text))
+
+
 # --- invariant 3.2: only a deterministic grader may hold a blocking gate ---
 
 
@@ -3141,8 +3158,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
-
-import yaml
 
 from onus.files import read_yaml
 from onus.metrics import AGGREGATIONS
@@ -3244,6 +3259,14 @@ def _parse_gates(raw: Any, metrics: Mapping[str, MetricSpec]) -> tuple[GateSpec,
             raise OnusConfigError(
                 f"gate {name!r} needs exactly one of 'floor' or 'zero_tolerance: true'"
             )
+        if floor is not None:
+            try:
+                floor = float(floor)
+            except (TypeError, ValueError) as exc:
+                # A bare ValueError would escape the command line's OnusError handler.
+                raise OnusConfigError(
+                    f"gate {name!r}: floor {floor!r} is not a number"
+                ) from exc
         control = body.get("positive_control")
         if zero_tolerance:
             # Invariant 3.1 — a gate that can pass by doing nothing is not a gate.
@@ -3259,10 +3282,18 @@ def _parse_gates(raw: Any, metrics: Mapping[str, MetricSpec]) -> tuple[GateSpec,
                 raise OnusConfigError(
                     f"gate {name!r}: positive_control {control!r} names no configured metric"
                 )
+        elif control:
+            # Silently ignoring it would leave the author believing they had a
+            # control. Only a zero-tolerance gate can pass by doing nothing, so
+            # only a zero-tolerance gate has anything for a control to prove.
+            raise OnusConfigError(
+                f"gate {name!r} sets 'positive_control' but is not a zero-tolerance gate; "
+                "a floor gate cannot pass vacuously, so a control would prove nothing"
+            )
         out.append(
             GateSpec(
                 metric=name,
-                floor=None if floor is None else float(floor),
+                floor=floor,
                 zero_tolerance=zero_tolerance,
                 positive_control=control,
             )
@@ -3305,7 +3336,7 @@ def load_config(path: str | Path) -> Config:
 - [ ] **Step 4: Run to verify it passes**
 
 Run: `uv run pytest tests/test_config.py -v`
-Expected: PASS, 13 tests
+Expected: PASS, 15 tests
 
 - [ ] **Step 5: Commit**
 
