@@ -2468,7 +2468,7 @@ git commit -m "feat: trajectory budget grader"
 import pytest
 
 from onus.graders.counts import ZeroToleranceCount
-from onus.types import Item, Observation, Unevaluable, Verdict
+from onus.types import Item, Observation, OnusConfigError, Unevaluable, Verdict
 
 ITEM = Item(id="acct_0001", expect={})
 
@@ -2487,7 +2487,7 @@ def test_nonzero_count_fails_and_records_raw_value():
     v = ZeroToleranceCount(label="foreign_leaks")(ITEM, _obs({"foreign_leaks": 3}))
     assert v.score == 0.0
     assert v.value == 3.0
-    assert "3" in v.detail
+    assert "foreign_leaks=3" in v.detail
 
 
 def test_boolean_control_true_passes():
@@ -2513,6 +2513,24 @@ def test_unevaluable_when_label_absent():
 def test_unevaluable_when_labels_key_absent():
     with pytest.raises(Unevaluable):
         ZeroToleranceCount(label="foreign_leaks")(ITEM, Observation(item_id="acct_0001", data={}))
+
+
+def test_rejects_an_empty_label():
+    with pytest.raises(OnusConfigError, match="non-empty 'label'"):
+        ZeroToleranceCount()
+
+
+def test_unevaluable_when_the_count_is_not_a_number():
+    """A bare ValueError from float() would escape the CLI's OnusError handler."""
+    with pytest.raises(Unevaluable, match="not a number or boolean"):
+        ZeroToleranceCount(label="foreign_leaks")(ITEM, _obs({"foreign_leaks": "three"}))
+
+
+def test_a_count_above_one_still_records_its_raw_value():
+    """`value` is deliberately un-normalised: a gate sums raw leak counts."""
+    v = ZeroToleranceCount(label="foreign_leaks")(ITEM, _obs({"foreign_leaks": 47}))
+    assert v.value == 47.0
+    assert v.score == 0.0, "score stays in [0,1] even though value does not"
 
 
 def test_never_skips_a_zero_tolerance_check():
@@ -2543,7 +2561,7 @@ from dataclasses import dataclass
 from typing import ClassVar
 
 from onus.registry import register_grader
-from onus.types import Item, Observation, Unevaluable, Verdict
+from onus.types import Item, Observation, OnusConfigError, Unevaluable, Verdict
 
 
 @register_grader
@@ -2563,12 +2581,30 @@ class ZeroToleranceCount:
     reads: ClassVar[tuple[str, ...]] = ("labels",)
     deterministic: ClassVar[bool] = True
 
+    def __post_init__(self) -> None:
+        # The field carries a default so `build_grader`'s introspection stays
+        # uniform, but an empty label would read `labels[""]` for every item and
+        # report every one unevaluable. Fail at config load instead.
+        if not self.label:
+            raise OnusConfigError(f"{self.name} requires a non-empty 'label' parameter")
+
     def __call__(self, item: Item, obs: Observation) -> Verdict:
         labels = obs.require("labels", self.name)
         if self.label not in labels or labels[self.label] is None:
             raise Unevaluable(item.id, self.name, f"labels.{self.label}")
         raw = labels[self.label]
-        value = float(raw)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError) as exc:
+            # A bare ValueError here would escape the command line's OnusError
+            # handler. A non-numeric count is a trace the harness cannot judge.
+            raise Unevaluable(
+                item.id, self.name, f"labels.{self.label}",
+                message=(
+                    f"item {item.id!r}: labels.{self.label} is {raw!r}, "
+                    "which is not a number or boolean"
+                ),
+            ) from exc
         clean = value == 0.0 if self.expect_zero else value != 0.0
         wanted = "0" if self.expect_zero else "non-zero"
         return Verdict(
@@ -2611,7 +2647,7 @@ __all__ = [
 - [ ] **Step 5: Run to verify it passes**
 
 Run: `uv run pytest tests/test_graders_counts.py -v`
-Expected: PASS, 7 tests
+Expected: PASS, 10 tests
 
 - [ ] **Step 6: Commit**
 
