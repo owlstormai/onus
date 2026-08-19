@@ -1287,7 +1287,7 @@ Run `uv run pytest tests/test_graders_shared.py -v` — expect 10.
 Add to `tests/test_registry.py`:
 
 ```python
-def test_build_grader_turns_a_missing_required_param_into_a_config_error():
+def test_build_grader_reports_an_omitted_required_param_as_a_config_error():
     """A required parameter left out of the config must not escape as TypeError.
 
     `except OnusError` in the command line would not catch it, so an incomplete
@@ -1305,8 +1305,29 @@ def test_build_grader_turns_a_missing_required_param_into_a_config_error():
             return Verdict(self.name, item.id, 1.0, "ok")
 
     register_grader(NeedsLabel)
-    with pytest.raises(OnusConfigError, match="could not be constructed"):
+    with pytest.raises(OnusConfigError, match="missing required parameter"):
         build_grader({"grader": "needs_label"})
+
+
+def test_build_grader_does_not_swallow_a_type_error_from_post_init():
+    """A library bug must not be relabelled as the user's config being wrong."""
+
+    @dataclass(frozen=True)
+    class BrokenValidation:
+        k: int = 1
+        name: ClassVar[str] = "broken_validation"
+        reads: ClassVar[tuple[str, ...]] = ()
+        deterministic: ClassVar[bool] = True
+
+        def __post_init__(self) -> None:
+            "less than" < 1  # noqa: B015 - deliberate TypeError, simulating a bug
+
+        def __call__(self, item: Item, obs: Observation) -> Verdict:
+            return Verdict(self.name, item.id, 1.0, "ok")
+
+    register_grader(BrokenValidation)
+    with pytest.raises(TypeError):
+        build_grader({"grader": "broken_validation", "k": 2})
 ```
 
 Then in `src/onus/registry.py`, replace the final line of `build_grader`:
@@ -1318,18 +1339,33 @@ Then in `src/onus/registry.py`, replace the final line of `build_grader`:
 with:
 
 ```python
-    try:
-        return cls(**params)
-    except TypeError as exc:
-        # A missing required parameter, or any other __init__ arity problem. Left
-        # bare this is a TypeError, which the command line's `except OnusError`
-        # would not catch — a bad config would crash rather than exit cleanly.
+    # Check for omitted required parameters rather than catching TypeError from the
+    # call. Catching would also wrap __post_init__, so a genuine TypeError from a
+    # grader's own validation logic would be mislabelled as the user's config being
+    # wrong, sending them to hunt their YAML for a fault in library code.
+    if dataclasses.is_dataclass(cls):
+        required = {
+            f.name
+            for f in dataclasses.fields(cls)
+            if f.init
+            and f.default is dataclasses.MISSING
+            and f.default_factory is dataclasses.MISSING
+        }
+    else:
+        required = {
+            p.name
+            for p in inspect.signature(cls).parameters.values()
+            if p.default is inspect.Parameter.empty
+        }
+    omitted = sorted(required - set(params))
+    if omitted:
         raise OnusConfigError(
-            f"grader {name!r} could not be constructed from {sorted(params)}: {exc}"
-        ) from exc
+            f"grader {name!r} is missing required parameter(s) {omitted}"
+        )
+    return cls(**params)
 ```
 
-Run `uv run pytest tests/test_registry.py -v` — expect 20 passing.
+Run `uv run pytest tests/test_registry.py -v` — expect 21 passing.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1407,9 +1443,26 @@ def test_expect_label_unevaluable_when_the_labels_key_is_absent_entirely():
     assert exc.value.missing == "labels"
 
 
-def test_expect_label_rejects_an_empty_label():
+def test_expect_label_rejects_an_explicitly_empty_label():
     with pytest.raises(OnusConfigError, match="non-empty 'label'"):
-        ExpectLabel()
+        ExpectLabel(label="")
+
+
+def test_expect_label_omitted_entirely_is_a_config_error():
+    """Omission is caught by build_grader's required-parameter check."""
+    from onus.registry import build_grader
+
+    with pytest.raises(OnusConfigError, match="missing required parameter"):
+        build_grader({"grader": "expect_label"})
+
+
+def test_expect_label_unevaluable_when_the_label_value_is_null():
+    """The system recorded the key but produced no value - an integration gap."""
+    item = Item(id="i", expect={"risk": "high"})
+    obs = Observation(item_id="i", data={"labels": {"risk": None}})
+    with pytest.raises(Unevaluable) as exc:
+        ExpectLabel(label="risk")(item, obs)
+    assert exc.value.missing == "labels.risk"
 
 
 def test_route_uses_expect_key_override():
@@ -1496,7 +1549,7 @@ class ExpectLabel:
     graded against `labels.risk` with no configuration.
     """
 
-    label: str = ""
+    label: str
     expect_key: str | None = None
 
     name: ClassVar[str] = "expect_label"
@@ -1504,9 +1557,9 @@ class ExpectLabel:
     deterministic: ClassVar[bool] = True
 
     def __post_init__(self) -> None:
-        # The field carries a default so `build_grader`'s introspection stays
-        # uniform, but an empty label would grade every item against `labels[""]`
-        # and report every one unevaluable. Fail at config load instead.
+        # Required above, so omission is caught by build_grader. This catches the
+        # other case: an explicitly empty label, which would read `labels[""]` —
+        # absent on every item — and report a whole run unevaluable.
         if not self.label:
             raise OnusConfigError(f"{self.name} requires a non-empty 'label' parameter")
 
@@ -1516,7 +1569,11 @@ class ExpectLabel:
         if expected is None:
             return Verdict(self.name, item.id, None, f"item expects no {key!r}")
         labels = obs.require("labels", self.name)
-        if self.label not in labels:
+        # The mapping is null-checked by `require`, but the value inside it is not.
+        # A trace recording {"labels": {"risk": None}} means the system produced the
+        # key and no value — an integration gap. Scoring it as a mismatch would
+        # quietly corrupt the precision and recall counts these verdicts feed.
+        if self.label not in labels or labels[self.label] is None:
             raise Unevaluable(item.id, self.name, f"labels.{self.label}")
         predicted = labels[self.label]
         matched = str(predicted) == str(expected)
@@ -1544,7 +1601,7 @@ __all__ = ["retrieval", "routing"]
 - [ ] **Step 5: Run to verify it passes**
 
 Run: `uv run pytest tests/test_graders_routing.py -v`
-Expected: PASS, 13 tests
+Expected: PASS, 15 tests
 
 - [ ] **Step 6: Commit**
 
@@ -2650,9 +2707,9 @@ def test_unevaluable_when_labels_key_absent():
         ZeroToleranceCount(label="foreign_leaks")(ITEM, Observation(item_id="acct_0001", data={}))
 
 
-def test_rejects_an_empty_label():
+def test_rejects_an_explicitly_empty_label():
     with pytest.raises(OnusConfigError, match="non-empty 'label'"):
-        ZeroToleranceCount()
+        ZeroToleranceCount(label="")
 
 
 def test_unevaluable_when_the_count_is_not_a_number():
@@ -2709,7 +2766,7 @@ class ZeroToleranceCount:
     value as clean — use it for the positive control that proves the check ran.
     """
 
-    label: str = ""
+    label: str
     expect_zero: bool = True
 
     name: ClassVar[str] = "zero_tolerance_count"
@@ -2717,9 +2774,9 @@ class ZeroToleranceCount:
     deterministic: ClassVar[bool] = True
 
     def __post_init__(self) -> None:
-        # The field carries a default so `build_grader`'s introspection stays
-        # uniform, but an empty label would read `labels[""]` for every item and
-        # report every one unevaluable. Fail at config load instead.
+        # Required above, so omission is caught by build_grader. This catches the
+        # other case: an explicitly empty label, which would read `labels[""]` for
+        # every item and report every one unevaluable.
         if not self.label:
             raise OnusConfigError(f"{self.name} requires a non-empty 'label' parameter")
 
