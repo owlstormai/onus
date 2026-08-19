@@ -77,8 +77,13 @@ def build_grader(spec: Mapping[str, Any]) -> Grader:
         raise OnusConfigError(f"unknown grader {name!r}; registered: {sorted(GRADERS)}")
     cls = GRADERS[name]
     params = {k: v for k, v in spec.items() if k not in ("grader", "name")}
-    accepted = {f.name for f in dataclasses.fields(cls)} if dataclasses.is_dataclass(cls) else set(
-        inspect.signature(cls).parameters
+    # `fields()` includes init=False fields, which __init__ then rejects. Filtering
+    # here keeps a bad config an OnusConfigError rather than a bare TypeError that
+    # escapes the command line's error handling.
+    accepted = (
+        {f.name for f in dataclasses.fields(cls) if f.init}
+        if dataclasses.is_dataclass(cls)
+        else set(inspect.signature(cls).parameters)
     )
     unknown = sorted(set(params) - accepted)
     if unknown:

@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import ClassVar
 
 import pytest
@@ -103,6 +103,49 @@ def test_build_grader_unknown_param_raises_config_error():
     register_grader(_Dummy)
     with pytest.raises(OnusConfigError, match="does not accept"):
         build_grader({"grader": "dummy_grader", "kk": 7})
+
+
+def test_build_grader_rejects_an_init_false_field():
+    """`fields()` lists init=False fields but `__init__` refuses them.
+
+    Without filtering, such a name escapes the guard below and surfaces as a bare
+    TypeError, which the command line's OnusError handler would not catch.
+    """
+
+    @dataclass(frozen=True)
+    class WithCache:
+        k: int = 3
+        cache: tuple[str, ...] = field(default=(), init=False)
+        name: ClassVar[str] = "with_cache"
+        reads: ClassVar[tuple[str, ...]] = ()
+        deterministic: ClassVar[bool] = True
+
+        def __call__(self, item: Item, obs: Observation) -> Verdict:
+            return Verdict(self.name, item.id, 1.0, "ok")
+
+    register_grader(WithCache)
+    with pytest.raises(OnusConfigError, match="does not accept"):
+        build_grader({"grader": "with_cache", "cache": ("x",)})
+
+
+def test_build_grader_supports_a_non_dataclass_grader():
+    """`register_grader` does not require dataclass-ness, so this branch is live."""
+
+    class Plain:
+        name = "plain_grader"
+        reads = ("answer_text",)
+        deterministic = True
+
+        def __init__(self, threshold: float = 0.5) -> None:
+            self.threshold = threshold
+
+        def __call__(self, item: Item, obs: Observation) -> Verdict:
+            return Verdict(self.name, item.id, 1.0, "ok")
+
+    register_grader(Plain)
+    assert build_grader({"grader": "plain_grader", "threshold": 0.9}).threshold == 0.9
+    with pytest.raises(OnusConfigError, match="does not accept"):
+        build_grader({"grader": "plain_grader", "nope": 1})
 
 
 def test_register_and_get_loader():
