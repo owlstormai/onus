@@ -1134,8 +1134,63 @@ git commit -m "feat: recall@k and reciprocal-rank graders"
 
 **Files:**
 - Create: `src/onus/graders/routing.py`
-- Modify: `src/onus/graders/__init__.py`
-- Test: `tests/test_graders_routing.py`
+- Modify: `src/onus/graders/__init__.py`, `src/onus/registry.py`
+- Test: `tests/test_graders_routing.py`, `tests/test_registry.py`
+
+> This is the first task whose grader has a parameter that is optional to the
+> dataclass but mandatory in practice, which exposes a hole in `build_grader`:
+> a missing required argument surfaces as a bare `TypeError` from `cls(**params)`,
+> escaping the command line's `except OnusError`. Step 0 closes it generally;
+> `ExpectLabel.__post_init__` closes it specifically, with a better message.
+
+- [ ] **Step 0: Harden `build_grader` against constructor errors**
+
+Add to `tests/test_registry.py`:
+
+```python
+def test_build_grader_turns_a_missing_required_param_into_a_config_error():
+    """A required parameter left out of the config must not escape as TypeError.
+
+    `except OnusError` in the command line would not catch it, so an incomplete
+    config would crash with a traceback instead of exiting cleanly.
+    """
+
+    @dataclass(frozen=True)
+    class NeedsLabel:
+        label: str
+        name: ClassVar[str] = "needs_label"
+        reads: ClassVar[tuple[str, ...]] = ()
+        deterministic: ClassVar[bool] = True
+
+        def __call__(self, item: Item, obs: Observation) -> Verdict:
+            return Verdict(self.name, item.id, 1.0, "ok")
+
+    register_grader(NeedsLabel)
+    with pytest.raises(OnusConfigError, match="could not be constructed"):
+        build_grader({"grader": "needs_label"})
+```
+
+Then in `src/onus/registry.py`, replace the final line of `build_grader`:
+
+```python
+    return cls(**params)
+```
+
+with:
+
+```python
+    try:
+        return cls(**params)
+    except TypeError as exc:
+        # A missing required parameter, or any other __init__ arity problem. Left
+        # bare this is a TypeError, which the command line's `except OnusError`
+        # would not catch — a bad config would crash rather than exit cleanly.
+        raise OnusConfigError(
+            f"grader {name!r} could not be constructed from {sorted(params)}: {exc}"
+        ) from exc
+```
+
+Run `uv run pytest tests/test_registry.py -v` — expect 20 passing.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1145,7 +1200,7 @@ git commit -m "feat: recall@k and reciprocal-rank graders"
 import pytest
 
 from onus.graders.routing import ExpectLabel, ExpectRoute
-from onus.types import Item, Observation, Unevaluable
+from onus.types import Item, Observation, OnusConfigError, Unevaluable
 
 
 def test_route_match_records_predicted_and_expected_labels():
@@ -1205,6 +1260,32 @@ def test_expect_label_unevaluable_when_labels_present_but_key_absent():
     assert exc.value.missing == "labels.risk"
 
 
+def test_expect_label_unevaluable_when_the_labels_key_is_absent_entirely():
+    """Distinct from a missing single label: the trace recorded no labels at all."""
+    item = Item(id="i", expect={"risk": "high"})
+    with pytest.raises(Unevaluable) as exc:
+        ExpectLabel(label="risk")(item, Observation(item_id="i", data={}))
+    assert exc.value.missing == "labels"
+
+
+def test_expect_label_rejects_an_empty_label():
+    with pytest.raises(OnusConfigError, match="non-empty 'label'"):
+        ExpectLabel()
+
+
+def test_route_uses_expect_key_override():
+    item = Item(id="i", expect={"expected_route": "abstained"})
+    obs = Observation(item_id="i", data={"route": "abstained"})
+    assert ExpectRoute(expect_key="expected_route")(item, obs).score == 1.0
+
+
+def test_route_coerces_both_sides_to_string():
+    """YAML gives an int, a JSON trace gives a string. Same value, not a regression."""
+    item = Item(id="i", expect={"route": 1})
+    obs = Observation(item_id="i", data={"route": "1"})
+    assert ExpectRoute()(item, obs).score == 1.0
+
+
 def test_expect_label_uses_expect_key_override():
     item = Item(id="i", expect={"expected_risk": "high"})
     obs = Observation(item_id="i", data={"labels": {"risk": "high"}})
@@ -1224,6 +1305,11 @@ Expected: FAIL — `ModuleNotFoundError: No module named 'onus.graders.routing'`
 
 Both record `predicted` and `expected` in the verdict's labels, which is what the
 precision and recall aggregations consume.
+
+Both compare `str(predicted) == str(expected)` rather than raw values. That is
+deliberate leniency: a golden set is YAML and a trace is JSON, so the same logical
+value can arrive as `1` from one and `"1"` from the other. Coercing both sides keeps
+a serialization difference from being reported as a quality regression.
 """
 
 from __future__ import annotations
@@ -1232,7 +1318,7 @@ from dataclasses import dataclass
 from typing import ClassVar
 
 from onus.registry import register_grader
-from onus.types import Item, Observation, Unevaluable, Verdict
+from onus.types import Item, Observation, OnusConfigError, Unevaluable, Verdict
 
 
 @register_grader
@@ -1278,6 +1364,13 @@ class ExpectLabel:
     reads: ClassVar[tuple[str, ...]] = ("labels",)
     deterministic: ClassVar[bool] = True
 
+    def __post_init__(self) -> None:
+        # The field carries a default so `build_grader`'s introspection stays
+        # uniform, but an empty label would grade every item against `labels[""]`
+        # and report every one unevaluable. Fail at config load instead.
+        if not self.label:
+            raise OnusConfigError(f"{self.name} requires a non-empty 'label' parameter")
+
     def __call__(self, item: Item, obs: Observation) -> Verdict:
         key = self.expect_key or self.label
         expected = item.expect.get(key)
@@ -1312,7 +1405,7 @@ __all__ = ["retrieval", "routing"]
 - [ ] **Step 5: Run to verify it passes**
 
 Run: `uv run pytest tests/test_graders_routing.py -v`
-Expected: PASS, 9 tests
+Expected: PASS, 13 tests
 
 - [ ] **Step 6: Commit**
 
