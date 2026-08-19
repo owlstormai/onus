@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any, ClassVar, Mapping, Sequence
 
 from onus.graders._shared import applies, expected_ids
-from onus.registry import register_grader
+from onus.registry import get_tokenizer, register_grader
 from onus.types import Item, Observation, Unevaluable, Verdict
 
 
@@ -177,4 +177,56 @@ class ClaimSupportMean:
         score = sum(supports) / len(supports)
         return Verdict(
             self.name, item.id, score, f"mean support {score:.4f} over {len(supports)} claims"
+        )
+
+
+@register_grader
+@dataclass(frozen=True)
+class LexicalContainment:
+    """Mean fraction of each claim's tokens that appear in its cited evidence.
+
+    Containment, not overlap: evidence passages are much longer than claims, so
+    what matters is whether the claim is covered, not whether the passage says
+    anything extra.
+    """
+
+    tokenizer: str = "simple"
+    applies_when: str = "grounded"
+
+    name: ClassVar[str] = "lexical_containment"
+    reads: ClassVar[tuple[str, ...]] = ("citations",)
+    deterministic: ClassVar[bool] = True
+
+    def __post_init__(self) -> None:
+        # Resolve the name now, at config load, and discard the result. Looking it
+        # up only inside __call__ would defer a typo to the first non-skipped item —
+        # and if every item happened to be skipped, the typo would never surface at
+        # all, reappearing later as a confusing all-skipped empty metric.
+        get_tokenizer(self.tokenizer)
+
+    def __call__(self, item: Item, obs: Observation) -> Verdict:
+        if not applies(item, self.name, self.applies_when):
+            return Verdict(self.name, item.id, None, "item is not expected to be grounded")
+        tokenize = get_tokenizer(self.tokenizer)
+        citations = _citations(obs, self.name)
+        if not citations:
+            return Verdict(self.name, item.id, 0.0, "no citations to score")
+        scores: list[float] = []
+        for i, c in enumerate(citations):
+            for key in ("claim", "source_text"):
+                if key not in c or c[key] is None:
+                    raise Unevaluable(item.id, self.name, f"citations[{i}].{key}")
+            claim_tokens = tokenize(str(c["claim"]))
+            if not claim_tokens:
+                scores.append(0.0)
+                continue
+            evidence_tokens = tokenize(str(c["source_text"]))
+            scores.append(len(claim_tokens & evidence_tokens) / len(claim_tokens))
+        score = sum(scores) / len(scores)
+        return Verdict(
+            self.name,
+            item.id,
+            score,
+            f"mean containment {score:.4f} over {len(scores)} claims "
+            f"(tokenizer {self.tokenizer!r})",
         )
