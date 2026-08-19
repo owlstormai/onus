@@ -37,8 +37,11 @@ def observed_ids(obs: Observation, grader: str, key: str) -> list[str]:
     """Ids the trace recorded, coerced to str. Raises if absent or not a list."""
     raw = obs.require(key, grader)
     if not isinstance(raw, (list, tuple)):
-        raise Unevaluable.malformed_trace(
-            f"item {obs.item_id!r}: {key!r} must be a list of ids, "
-            f"got {type(raw).__name__} {raw!r}"
+        raise Unevaluable(
+            obs.item_id, grader, key,
+            message=(
+                f"item {obs.item_id!r}: grader {grader!r} expected a list of ids for "
+                f"{key!r}, got {type(raw).__name__} {raw!r}"
+            ),
         )
     return [str(d) for d in raw]

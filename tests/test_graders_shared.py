@@ -50,3 +50,13 @@ def test_observed_ids_rejects_a_bare_string():
     obs = Observation(item_id="i", data={"retrieved_ids": "policy-42"})
     with pytest.raises(Unevaluable, match="must be a list of ids, got str"):
         observed_ids(obs, "g", "retrieved_ids")
+
+
+def test_observed_ids_error_carries_the_item_and_grader():
+    """The command line's error reporting will read these fields."""
+    obs = Observation(item_id="G-001", data={"retrieved_ids": "policy-42"})
+    with pytest.raises(Unevaluable) as exc:
+        observed_ids(obs, "retrieval_recall_at_k", "retrieved_ids")
+    assert exc.value.item_id == "G-001"
+    assert exc.value.grader == "retrieval_recall_at_k"
+    assert exc.value.missing == "retrieved_ids"
