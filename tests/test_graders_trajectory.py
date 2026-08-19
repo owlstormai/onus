@@ -71,9 +71,34 @@ def test_unevaluable_when_trace_path_key_absent():
         TrajectoryBudget()(ITEM, Observation(item_id="i", data={}))
 
 
-def test_event_key_names_are_configurable(tmp_path):
-    path = _trace(tmp_path, [{"kind": "call"}, {"kind": "done"}])
-    grader = TrajectoryBudget(
-        event_key="kind", tool_call_event="call", final_event="done", max_tool_calls=8
-    )
-    assert grader(ITEM, _obs(path)).score == 1.0
+def test_a_valid_json_non_object_line_fails_rather_than_crashing(tmp_path):
+    """`42` is valid JSON. Reaching .get() on it raises AttributeError, which is not
+    an OnusError and would escape the command line's handler."""
+    path = tmp_path / "t.jsonl"
+    path.write_text('{"event": "final"}\n42\n')
+    v = TrajectoryBudget()(ITEM, _obs(path))
+    assert v.score == 0.0
+    assert "not a JSON object, got int" in v.detail
+
+
+def test_a_json_array_line_also_fails(tmp_path):
+    path = tmp_path / "t.jsonl"
+    path.write_text('[1, 2, 3]\n')
+    v = TrajectoryBudget()(ITEM, _obs(path))
+    assert v.score == 0.0
+    assert "not a JSON object, got list" in v.detail
+
+
+def test_a_directory_trace_path_fails_rather_than_crashing(tmp_path):
+    """`path.exists()` is true for a directory, which then raises on read."""
+    v = TrajectoryBudget()(ITEM, _obs(tmp_path))
+    assert v.score == 0.0
+    assert "no trajectory file" in v.detail
+
+
+def test_the_documented_schema_detects_errors(tmp_path):
+    """Pins the fixed schema. A consumer whose trace differs normalises on emit."""
+    events = [{"event": "tool_result", "result": {"error": "boom"}}] * 3 + [{"event": "final"}]
+    v = TrajectoryBudget(max_error_results=2)(ITEM, _obs(_trace(tmp_path, events)))
+    assert v.score == 0.0
+    assert "3 errored" in v.detail
