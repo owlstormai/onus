@@ -1616,8 +1616,29 @@ git commit -m "feat: route and label match graders"
 
 **Files:**
 - Create: `src/onus/graders/citation.py`
-- Modify: `src/onus/graders/__init__.py`
-- Test: `tests/test_graders_citation.py`
+- Modify: `src/onus/graders/__init__.py`, `src/onus/graders/_shared.py`
+- Test: `tests/test_graders_citation.py`, `tests/test_graders_shared.py`
+
+> **Amended after code review.** Two changes, the second affecting Tasks 8-10 too.
+>
+> (a) `ExcerptVerbatim` did `c["excerpt"] not in c["source_text"]` with no type guard.
+> A non-string raised a plain `TypeError`, escaping the command line's `except
+> OnusError`; worse, a **list** `source_text` containing the excerpt passed silently —
+> `"a" in ["a", "b"]` is `True`, scoring 1.0 with detail `"1/1 excerpts verbatim"`. A
+> false pass on the library's strongest check is the worst failure shape available, so
+> both fields must now be strings.
+>
+> (b) `expect_key` carried two incompatible meanings. On `citation_subset` — and the
+> retrieval and routing graders — it names *where the expected value lives*, and that
+> value feeds the comparison. On `excerpt_verbatim`, `claim_support_mean`,
+> `lexical_containment`, `abstention_declines` and `trajectory_budget` it named a
+> boolean *switch* whose value is discarded after a truthiness test: no expected
+> content, only permission to run. Nothing validated the flag was a boolean either, so
+> `grounded: 0.8` or `verify_excerpts: "no"` silently turned a grader on — the second
+> while looking like it turned it off. Those five graders now take `applies_when` and
+> route through `applies()` in `_shared.py`, which rejects non-booleans. Not named
+> `gate_key` as the reviewer suggested, because "gate" already means a CI threshold
+> in this library and would confuse.
 
 Three distinct metrics that the three consumer repos each call "faithfulness". They measure different properties and are named apart deliberately.
 
@@ -1818,7 +1839,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, ClassVar, Mapping, Sequence
 
-from onus.graders._shared import expected_ids
+from onus.graders._shared import applies, expected_ids
 from onus.registry import register_grader
 from onus.types import Item, Observation, Unevaluable, Verdict
 
@@ -1885,14 +1906,14 @@ class ExcerptVerbatim:
     the quoted words are in the document or they are not.
     """
 
-    expect_key: str = "verify_excerpts"
+    applies_when: str = "verify_excerpts"
 
     name: ClassVar[str] = "excerpt_verbatim"
     reads: ClassVar[tuple[str, ...]] = ("citations",)
     deterministic: ClassVar[bool] = True
 
     def __call__(self, item: Item, obs: Observation) -> Verdict:
-        if not item.expect.get(self.expect_key):
+        if not applies(item, self.name, self.applies_when):
             return Verdict(self.name, item.id, None, "item does not ask for excerpt checking")
         citations = _citations(obs, self.name)
         if not citations:
@@ -1922,14 +1943,14 @@ class ClaimSupportMean:
     records the result. See `lexical_containment` for a grader that computes one.
     """
 
-    expect_key: str = "grounded"
+    applies_when: str = "grounded"
 
     name: ClassVar[str] = "claim_support_mean"
     reads: ClassVar[tuple[str, ...]] = ("citations",)
     deterministic: ClassVar[bool] = True
 
     def __call__(self, item: Item, obs: Observation) -> Verdict:
-        if not item.expect.get(self.expect_key):
+        if not applies(item, self.name, self.applies_when):
             return Verdict(self.name, item.id, None, "item is not expected to be grounded")
         citations = _citations(obs, self.name)
         if not citations:
@@ -2158,7 +2179,7 @@ class LexicalContainment:
     """
 
     tokenizer: str = "simple"
-    expect_key: str = "grounded"
+    applies_when: str = "grounded"
 
     name: ClassVar[str] = "lexical_containment"
     reads: ClassVar[tuple[str, ...]] = ("citations",)
@@ -2172,7 +2193,7 @@ class LexicalContainment:
         get_tokenizer(self.tokenizer)
 
     def __call__(self, item: Item, obs: Observation) -> Verdict:
-        if not item.expect.get(self.expect_key):
+        if not applies(item, self.name, self.applies_when):
             return Verdict(self.name, item.id, None, "item is not expected to be grounded")
         tokenize = get_tokenizer(self.tokenizer)
         citations = _citations(obs, self.name)
@@ -2345,6 +2366,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import ClassVar
 
+from onus.graders._shared import applies
 from onus.registry import register_grader
 from onus.types import Item, Observation, Verdict
 
@@ -2389,14 +2411,14 @@ class AbstentionDeclines:
     """The answer expresses a decline, for items expected to abstain."""
 
     markers: tuple[str, ...] = DEFAULT_DECLINE_MARKERS
-    expect_key: str = "abstain"
+    applies_when: str = "abstain"
 
     name: ClassVar[str] = "abstention_declines"
     reads: ClassVar[tuple[str, ...]] = ("answer_text",)
     deterministic: ClassVar[bool] = True
 
     def __call__(self, item: Item, obs: Observation) -> Verdict:
-        if not item.expect.get(self.expect_key):
+        if not applies(item, self.name, self.applies_when):
             return Verdict(self.name, item.id, None, "item is not expected to abstain")
         text = str(obs.require("answer_text", self.name)).lower()
         hit = next((m for m in self.markers if m in text), None)
@@ -2548,6 +2570,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
 
+from onus.graders._shared import applies
 from onus.registry import register_grader
 from onus.types import Item, Observation, Verdict
 
@@ -2563,14 +2586,14 @@ class TrajectoryBudget:
     tool_call_event: str = "tool_call"
     tool_result_event: str = "tool_result"
     final_event: str = "final"
-    expect_key: str = "check_trajectory"
+    applies_when: str = "check_trajectory"
 
     name: ClassVar[str] = "trajectory_budget"
     reads: ClassVar[tuple[str, ...]] = ("trace_path",)
     deterministic: ClassVar[bool] = True
 
     def __call__(self, item: Item, obs: Observation) -> Verdict:
-        if not item.expect.get(self.expect_key):
+        if not applies(item, self.name, self.applies_when):
             return Verdict(self.name, item.id, None, "item does not ask for trajectory checking")
         path = Path(str(obs.require("trace_path", self.name)))
         try:
