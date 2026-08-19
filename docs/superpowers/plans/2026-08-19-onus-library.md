@@ -795,6 +795,29 @@ def test_load_yaml_items_accepts_custom_root_key(tmp_path):
     assert [i.id for i in items] == ["G-001"]
 
 
+def test_load_yaml_items_rejects_non_mapping_expect(tmp_path):
+    path = tmp_path / "items.yaml"
+    path.write_text("items:\n  - id: G-001\n    expect: [not, a, mapping]\n")
+    with pytest.raises(OnusConfigError, match="'expect' must be a mapping") as exc:
+        list(load_yaml_items(path))
+    assert "items.yaml" in str(exc.value), "the error must name the file, not just the id"
+    assert "G-001" in str(exc.value)
+
+
+def test_load_yaml_items_rejects_non_string_tags(tmp_path):
+    path = tmp_path / "items.yaml"
+    path.write_text("items:\n  - id: G-001\n    tags: [1, 2]\n    expect: {}\n")
+    with pytest.raises(OnusConfigError, match="'tags' must be a list of strings"):
+        list(load_yaml_items(path))
+
+
+def test_load_yaml_items_rejects_a_non_mapping_entry(tmp_path):
+    path = tmp_path / "items.yaml"
+    path.write_text("items:\n  - just a string\n")
+    with pytest.raises(OnusConfigError, match="must be a mapping, got str"):
+        list(load_yaml_items(path))
+
+
 def test_load_jsonl_items(tmp_path):
     path = tmp_path / "items.jsonl"
     path.write_text(
@@ -827,6 +850,11 @@ Expected: FAIL — `ModuleNotFoundError: No module named 'onus.loaders'`
 These read Onus's own plain shapes. A consumer whose golden set has a different
 shape registers a short loader of its own rather than editing the golden set — see
 `register_loader`.
+
+Both loaders are generators, so validation errors surface during iteration rather
+than at call time. Every caller materializes with `list(...)` before grading starts,
+so a bad golden set still fails before any metric is computed — which is the
+property that matters. Streaming keeps a 300-item set from being built twice.
 """
 
 from __future__ import annotations
@@ -852,10 +880,10 @@ def _item_from_mapping(raw: Any, where: str, seen: set[str]) -> Item:
     seen.add(item_id)
     expect = raw.get("expect", {})
     if not isinstance(expect, Mapping):
-        raise OnusConfigError(f"{item_id}: 'expect' must be a mapping")
+        raise OnusConfigError(f"{where} (id {item_id!r}): 'expect' must be a mapping")
     tags = raw.get("tags", [])
     if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
-        raise OnusConfigError(f"{item_id}: 'tags' must be a list of strings")
+        raise OnusConfigError(f"{where} (id {item_id!r}): 'tags' must be a list of strings")
     return Item(id=item_id, expect=dict(expect), tags=tuple(tags))
 
 
@@ -889,7 +917,7 @@ def load_jsonl_items(path: str | Path) -> Iterator[Item]:
 - [ ] **Step 4: Run to verify it passes**
 
 Run: `uv run pytest tests/test_loaders.py -v`
-Expected: PASS, 7 tests
+Expected: PASS, 10 tests
 
 - [ ] **Step 5: Commit**
 
