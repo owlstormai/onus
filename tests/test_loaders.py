@@ -41,10 +41,31 @@ def test_load_yaml_items_rejects_missing_id(tmp_path):
         list(load_yaml_items(path))
 
 
-def test_load_yaml_items_rejects_wrong_root(tmp_path):
+def test_load_yaml_items_rejects_an_absent_root_key(tmp_path):
     path = tmp_path / "items.yaml"
     path.write_text("questions: []\n")
-    with pytest.raises(OnusConfigError, match="'items'"):
+    with pytest.raises(OnusConfigError, match="expected a list under 'items', got nothing"):
+        list(load_yaml_items(path))
+
+
+def test_load_yaml_items_rejects_a_root_key_that_is_not_a_list(tmp_path):
+    path = tmp_path / "items.yaml"
+    path.write_text("items: 5\n")
+    with pytest.raises(OnusConfigError, match="expected a list under 'items', got int"):
+        list(load_yaml_items(path))
+
+
+def test_load_yaml_items_rejects_a_non_mapping_top_level(tmp_path):
+    path = tmp_path / "items.yaml"
+    path.write_text("- just a list\n")
+    with pytest.raises(OnusConfigError, match="expected a mapping at the top level, got list"):
+        list(load_yaml_items(path))
+
+
+def test_load_yaml_items_rejects_an_empty_file(tmp_path):
+    path = tmp_path / "items.yaml"
+    path.write_text("")
+    with pytest.raises(OnusConfigError, match="expected a mapping at the top level, got NoneType"):
         list(load_yaml_items(path))
 
 
