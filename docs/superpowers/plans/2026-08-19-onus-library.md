@@ -3867,6 +3867,26 @@ def test_summary_omits_the_failing_table_when_everything_passed(tmp_path):
     assert "Failing items" not in (tmp_path / "summary.md").read_text()
 
 
+def test_summary_renders_an_undefined_metric_as_a_word_not_a_number(tmp_path):
+    """Formatting None with :.3f would raise; printing 0.000 would be a lie."""
+    report = GradeReport(
+        metrics={"recall_at_5": None},
+        gate_failures=("recall_at_5: undefined — no verdict predicted 'abstained'",),
+        verdicts=(),
+        counts={},
+        n_items=2,
+        undefined={"recall_at_5": "no verdict predicted 'abstained'"},
+    )
+    write_all(report, _config(), tmp_path)
+    text = (tmp_path / "summary.md").read_text()
+    assert "undefined" in text
+    assert "no verdict predicted" in text
+    badge = json.loads((tmp_path / "badges" / "recall_at_5.json").read_text())
+    assert badge["message"] == "undefined"
+    assert badge["color"] == "red"
+    assert json.loads((tmp_path / "results.json").read_text())["metrics"]["recall_at_5"] is None
+
+
 def test_history_appends_rather_than_overwrites(tmp_path):
     append_history(_report(), tmp_path, ran_at="2026-08-19T00:00:00+00:00")
     append_history(_report(), tmp_path, ran_at="2026-08-19T01:00:00+00:00")
@@ -3938,6 +3958,7 @@ def write_results(report: GradeReport, out_dir: Path) -> Path:
                 "passed": report.passed,
                 "n_items": report.n_items,
                 "metrics": dict(report.metrics),
+                "undefined": dict(report.undefined),
                 "gate_failures": list(report.gate_failures),
                 "counts": {k: dict(v) for k, v in report.counts.items()},
                 "system_errors": list(report.errors),
@@ -3974,11 +3995,18 @@ def write_summary(report: GradeReport, config: Config, out_dir: Path) -> Path:
             gate_text = "must be 0"
         else:
             gate_text = f"floor {gate.floor:.3f}"
-        lines.append(f"| {spec.name} | {value:.3f} | {gate_text} |")
+        # An undefined metric renders as a word, not a number. Formatting None with
+        # `:.3f` would raise, and printing 0.000 would be a lie about what happened.
+        shown = "undefined" if value is None else f"{value:.3f}"
+        lines.append(f"| {spec.name} | {shown} | {gate_text} |")
 
     lines += ["", "**Gates:** " + ("all green" if report.passed else "FAILED"), ""]
     if report.gate_failures:
         lines += [f"- {f}" for f in report.gate_failures] + [""]
+    if report.undefined:
+        lines += ["**Undefined metrics:**"] + [
+            f"- {name}: {reason}" for name, reason in sorted(report.undefined.items())
+        ] + [""]
     if report.errors:
         lines += [f"**System errors on {len(report.errors)} item(s):** "
                   + ", ".join(report.errors[:10]), ""]
@@ -4003,12 +4031,18 @@ def write_badges(report: GradeReport, config: Config, out_dir: Path) -> list[Pat
     badge_dir = ensure_dir(out_dir / "badges", "badge directory")
     written: list[Path] = []
     for gate in config.gates:
-        payload = badge_payload(
-            gate.metric,
-            report.metrics[gate.metric],
-            gate.floor,
-            zero_tolerance=gate.zero_tolerance,
-        )
+        value = report.metrics[gate.metric]
+        if value is None:
+            payload = {
+                "schemaVersion": 1,
+                "label": f"onus: {gate.metric}",
+                "message": "undefined",
+                "color": "red",
+            }
+        else:
+            payload = badge_payload(
+                gate.metric, value, gate.floor, zero_tolerance=gate.zero_tolerance
+            )
         path = badge_dir / f"{gate.metric}.json"
         path.write_text(json.dumps(payload) + "\n")
         written.append(path)
@@ -4040,7 +4074,7 @@ def write_all(report: GradeReport, config: Config, out_dir: Path) -> None:
 - [ ] **Step 4: Run to verify they pass**
 
 Run: `uv run pytest tests/test_report.py -v`
-Expected: PASS, 12 tests
+Expected: PASS, 13 tests
 
 - [ ] **Step 5: Commit**
 
