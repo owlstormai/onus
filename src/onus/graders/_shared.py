@@ -45,3 +45,23 @@ def observed_ids(obs: Observation, grader: str, key: str) -> list[str]:
             ),
         )
     return [str(d) for d in raw]
+
+
+def applies(item: Item, grader: str, key: str) -> bool:
+    """Whether an opt-in grader applies to this item, per a boolean flag.
+
+    Distinct from `expect_key`, which names where an expected *value* lives. This
+    names a switch: its value is never compared against anything, it only decides
+    whether the grader runs at all. Non-booleans are rejected rather than coerced,
+    because `grounded: 0.8` and `verify_excerpts: "no"` are both truthy and would
+    silently turn a grader on — the second one while looking like it turned it off.
+    """
+    raw = item.expect.get(key)
+    if raw is None:
+        return False
+    if not isinstance(raw, bool):
+        raise OnusConfigError(
+            f"item {item.id!r}: expect[{key!r}] switches {grader!r} on or off and must "
+            f"be true or false, got {type(raw).__name__} {raw!r}"
+        )
+    return raw

@@ -1,6 +1,6 @@
 import pytest
 
-from onus.graders._shared import expected_ids, observed_ids
+from onus.graders._shared import applies, expected_ids, observed_ids
 from onus.types import Item, Observation, OnusConfigError, Unevaluable
 
 
@@ -60,3 +60,17 @@ def test_observed_ids_error_carries_the_item_and_grader():
     assert exc.value.item_id == "G-001"
     assert exc.value.grader == "retrieval_recall_at_k"
     assert exc.value.missing == "retrieved_ids"
+
+
+def test_applies_is_false_when_the_key_is_absent():
+    assert applies(Item(id="i", expect={}), "g", "grounded") is False
+
+
+def test_applies_reads_a_boolean():
+    assert applies(Item(id="i", expect={"grounded": True}), "g", "grounded") is True
+    assert applies(Item(id="i", expect={"grounded": False}), "g", "grounded") is False
+
+
+def test_applies_rejects_a_non_boolean():
+    with pytest.raises(OnusConfigError, match="must be true or false, got int"):
+        applies(Item(id="i", expect={"grounded": 1}), "g", "grounded")

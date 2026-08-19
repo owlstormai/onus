@@ -73,6 +73,36 @@ def test_excerpt_verbatim_unevaluable_when_source_text_missing():
     assert exc.value.missing == "citations[0].source_text"
 
 
+def test_excerpt_verbatim_unevaluable_when_excerpt_missing():
+    item = Item(id="i", expect={"verify_excerpts": True})
+    with pytest.raises(Unevaluable) as exc:
+        ExcerptVerbatim()(item, _obs([{"id": "a", "source_text": "x"}]))
+    assert exc.value.missing == "citations[0].excerpt"
+
+
+def test_excerpt_verbatim_rejects_a_non_string_source_text():
+    """A list source_text would pass a bare `in` check without verifying anything."""
+    item = Item(id="i", expect={"verify_excerpts": True})
+    obs = _obs([{"id": "a", "excerpt": "a", "source_text": ["a", "b"]}])
+    with pytest.raises(Unevaluable, match="must be a string, got list"):
+        ExcerptVerbatim()(item, obs)
+
+
+def test_excerpt_verbatim_rejects_a_non_string_excerpt():
+    item = Item(id="i", expect={"verify_excerpts": True})
+    obs = _obs([{"id": "a", "excerpt": 123, "source_text": "abc123def"}])
+    with pytest.raises(Unevaluable, match="must be a string, got int"):
+        ExcerptVerbatim()(item, obs)
+
+
+def test_excerpt_verbatim_does_not_normalise_a_line_wrap():
+    """Documented limitation, asserted so it reads as intentional, not accidental."""
+    item = Item(id="i", expect={"verify_excerpts": True})
+    obs = _obs([{"id": "a", "excerpt": "keys rotate annually",
+                 "source_text": "our keys rotate\nannually here"}])
+    assert ExcerptVerbatim()(item, obs).score == 0.0
+
+
 def test_excerpt_verbatim_with_no_citations_scores_zero():
     item = Item(id="i", expect={"verify_excerpts": True})
     v = ExcerptVerbatim()(item, _obs([]))
@@ -162,3 +192,28 @@ def test_all_citation_graders_are_deterministic():
     assert CitationSubset.deterministic is True
     assert ExcerptVerbatim.deterministic is True
     assert ClaimSupportMean.deterministic is True
+
+
+def test_citation_subset_honours_an_overridden_expect_key():
+    item = Item(id="i", expect={"allowed_docs": ["a"]})
+    assert CitationSubset(expect_key="allowed_docs")(item, _obs([{"id": "a"}])).score == 1.0
+
+
+def test_opt_in_flag_must_be_a_boolean():
+    """`grounded: 0.8` is truthy and would silently switch the grader on."""
+    item = Item(id="i", expect={"grounded": 0.8})
+    with pytest.raises(OnusConfigError, match="must be true or false, got float"):
+        ClaimSupportMean()(item, _obs([{"id": "a", "support": 1.0}]))
+
+
+def test_a_quoted_no_does_not_silently_enable_a_grader():
+    """YAML parses bare `no` as False, but `"no"` stays a truthy string."""
+    item = Item(id="i", expect={"verify_excerpts": "no"})
+    with pytest.raises(OnusConfigError, match="must be true or false, got str"):
+        ExcerptVerbatim()(item, _obs([{"id": "a", "excerpt": "x", "source_text": "x"}]))
+
+
+def test_applies_when_can_be_overridden():
+    item = Item(id="i", expect={"check_grounding": True})
+    obs = _obs([{"id": "a", "support": 0.5}])
+    assert ClaimSupportMean(applies_when="check_grounding")(item, obs).score == 0.5

@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, ClassVar, Mapping, Sequence
 
-from onus.graders._shared import expected_ids
+from onus.graders._shared import applies, expected_ids
 from onus.registry import register_grader
 from onus.types import Item, Observation, Unevaluable, Verdict
 
@@ -81,26 +81,42 @@ class ExcerptVerbatim:
 
     The strongest available check: it requires no model and no judgement. Either
     the quoted words are in the document or they are not.
+
+    No whitespace normalisation, deliberately. An excerpt that reads across a
+    line-wrap in `source_text` — a newline where the excerpt has a space — will not
+    match. Normalise `source_text` in your loader before it reaches Onus if your
+    source documents wrap lines; doing it here would mean this grader made a
+    judgement call, and its whole value is that it makes none.
     """
 
-    expect_key: str = "verify_excerpts"
+    applies_when: str = "verify_excerpts"
 
     name: ClassVar[str] = "excerpt_verbatim"
     reads: ClassVar[tuple[str, ...]] = ("citations",)
     deterministic: ClassVar[bool] = True
 
     def __call__(self, item: Item, obs: Observation) -> Verdict:
-        if not item.expect.get(self.expect_key):
-            return Verdict(self.name, item.id, None, "item does not ask for excerpt checking")
+        if not applies(item, self.name, self.applies_when):
+            return Verdict(self.name, item.id, None, "item does not opt into excerpt checking")
         citations = _citations(obs, self.name)
         if not citations:
             return Verdict(self.name, item.id, 0.0, "no citations to verify")
         bad: list[Any] = []
         for i, c in enumerate(citations):
-            if "excerpt" not in c or c["excerpt"] is None:
-                raise Unevaluable(item.id, self.name, f"citations[{i}].excerpt")
-            if "source_text" not in c or c["source_text"] is None:
-                raise Unevaluable(item.id, self.name, f"citations[{i}].source_text")
+            for key in ("excerpt", "source_text"):
+                if key not in c or c[key] is None:
+                    raise Unevaluable(item.id, self.name, f"citations[{i}].{key}")
+                if not isinstance(c[key], str):
+                    # A bare `in` against a non-string either raises TypeError — not
+                    # an OnusError, so it escapes the command line — or, for a list,
+                    # silently reports a verbatim pass it never verified.
+                    raise Unevaluable(
+                        item.id, self.name, f"citations[{i}].{key}",
+                        message=(
+                            f"item {item.id!r}: citations[{i}].{key} must be a string, "
+                            f"got {type(c[key]).__name__} {c[key]!r}"
+                        ),
+                    )
             if c["excerpt"] not in c["source_text"]:
                 bad.append(c.get("id", i))
         score = (len(citations) - len(bad)) / len(citations)
@@ -116,18 +132,21 @@ class ExcerptVerbatim:
 class ClaimSupportMean:
     """Mean of the per-claim support scores the system recorded on its citations.
 
-    Onus does not compute support here — the system owns its scoring function and
-    records the result. See `lexical_containment` for a grader that computes one.
+    Onus trusts these numbers outright. A system that inflates its own support
+    scores inflates this metric too, and Onus cannot detect that — it never sees
+    the claim or the evidence, only the number. Prefer `lexical_containment`, which
+    computes containment itself and cannot be talked into a better score. Use this
+    grader when you need parity with a scoring pipeline you do not control.
     """
 
-    expect_key: str = "grounded"
+    applies_when: str = "grounded"
 
     name: ClassVar[str] = "claim_support_mean"
     reads: ClassVar[tuple[str, ...]] = ("citations",)
     deterministic: ClassVar[bool] = True
 
     def __call__(self, item: Item, obs: Observation) -> Verdict:
-        if not item.expect.get(self.expect_key):
+        if not applies(item, self.name, self.applies_when):
             return Verdict(self.name, item.id, None, "item is not expected to be grounded")
         citations = _citations(obs, self.name)
         if not citations:
