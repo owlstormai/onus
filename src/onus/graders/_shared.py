@@ -40,8 +40,8 @@ def observed_ids(obs: Observation, grader: str, key: str) -> list[str]:
         raise Unevaluable(
             obs.item_id, grader, key,
             message=(
-                f"item {obs.item_id!r}: grader {grader!r} expected a list of ids for "
-                f"{key!r}, got {type(raw).__name__} {raw!r}"
+                f"item {obs.item_id!r}: grader {grader!r}: {key!r} must be a list "
+                f"of ids, got {type(raw).__name__} {raw!r}"
             ),
         )
     return [str(d) for d in raw]
