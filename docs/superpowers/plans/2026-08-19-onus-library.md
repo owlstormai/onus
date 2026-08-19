@@ -414,6 +414,7 @@ from typing import ClassVar
 
 import pytest
 
+from onus import registry
 from onus.registry import (
     GRADERS,
     build_grader,
@@ -424,6 +425,22 @@ from onus.registry import (
     register_tokenizer,
 )
 from onus.types import Item, Observation, OnusConfigError, Verdict
+
+
+@pytest.fixture(autouse=True)
+def _isolate_registries():
+    """Registration mutates module-level dicts. Restore them between tests.
+
+    The contents are swapped in place rather than the dict objects rebound,
+    because this module imported `GRADERS` by name — rebinding the module
+    attribute would leave the imported alias pointing at the original dict.
+    """
+    live = (registry.GRADERS, registry.LOADERS, registry.TOKENIZERS)
+    saved = [dict(d) for d in live]
+    yield
+    for d, snapshot in zip(live, saved):
+        d.clear()
+        d.update(snapshot)
 
 
 @dataclass(frozen=True)
@@ -437,28 +454,49 @@ class _Dummy:
         return Verdict(self.name, item.id, 1.0, f"k={self.k}")
 
 
-def test_register_grader_keys_on_class_name(monkeypatch):
-    monkeypatch.setitem(GRADERS, "dummy_grader", _Dummy)
+def test_register_grader_keys_on_class_name():
+    assert register_grader(_Dummy) is _Dummy, "decorator must return the class"
     assert GRADERS["dummy_grader"] is _Dummy
 
 
-def test_register_grader_rejects_duplicate_name(monkeypatch):
-    monkeypatch.setitem(GRADERS, "dummy_grader", _Dummy)
+def test_register_grader_rejects_duplicate_name():
+    register_grader(_Dummy)
     with pytest.raises(OnusConfigError, match="already registered"):
         register_grader(_Dummy)
 
 
-def test_build_grader_instantiates_with_params(monkeypatch):
-    monkeypatch.setitem(GRADERS, "dummy_grader", _Dummy)
+def test_register_grader_rejects_a_class_with_no_name():
+    class Nameless:
+        deterministic = True
+
+    with pytest.raises(OnusConfigError, match="non-empty str `name`"):
+        register_grader(Nameless)
+
+
+def test_register_grader_rejects_a_class_with_no_determinism_declaration():
+    class Undeclared:
+        name = "undeclared"
+
+    with pytest.raises(OnusConfigError, match="must declare `deterministic: bool`"):
+        register_grader(Undeclared)
+
+
+def test_build_grader_instantiates_with_params():
+    register_grader(_Dummy)
     grader = build_grader({"grader": "dummy_grader", "k": 7})
     assert grader.k == 7
     assert grader.name == "dummy_grader"
 
 
-def test_build_grader_defaults_grader_key_to_label(monkeypatch):
-    monkeypatch.setitem(GRADERS, "dummy_grader", _Dummy)
-    grader = build_grader({"grader": "dummy_grader"})
-    assert grader.k == 3
+def test_build_grader_uses_defaults_when_no_params_given():
+    register_grader(_Dummy)
+    assert build_grader({"grader": "dummy_grader"}).k == 3
+
+
+def test_build_grader_ignores_the_label_key():
+    """`name` in a spec is the consumer's label for this instance, not a parameter."""
+    register_grader(_Dummy)
+    assert build_grader({"grader": "dummy_grader", "name": "my_recall"}).k == 3
 
 
 def test_build_grader_unknown_name_raises_config_error():
@@ -466,8 +504,14 @@ def test_build_grader_unknown_name_raises_config_error():
         build_grader({"grader": "nope"})
 
 
-def test_build_grader_unknown_param_raises_config_error(monkeypatch):
-    monkeypatch.setitem(GRADERS, "dummy_grader", _Dummy)
+def test_build_grader_missing_grader_key_raises_config_error():
+    with pytest.raises(OnusConfigError, match="needs a 'grader' name"):
+        build_grader({"k": 7})
+
+
+def test_build_grader_unknown_param_raises_config_error():
+    """A typo in a threshold must fail loudly, never grade silently with the default."""
+    register_grader(_Dummy)
     with pytest.raises(OnusConfigError, match="does not accept"):
         build_grader({"grader": "dummy_grader", "kk": 7})
 
@@ -478,6 +522,15 @@ def test_register_and_get_loader():
         return [Item(id="x", expect={})]
 
     assert get_loader("loader_under_test") is _load
+
+
+def test_register_loader_rejects_duplicate_name():
+    @register_loader("loader_under_test")
+    def _load(path):
+        return []
+
+    with pytest.raises(OnusConfigError, match="already registered"):
+        register_loader("loader_under_test")(_load)
 
 
 def test_get_loader_unknown_raises_config_error():
@@ -493,9 +546,25 @@ def test_register_and_get_tokenizer():
     assert get_tokenizer("tokenizer_under_test")("a b") == {"a", "b"}
 
 
+def test_register_tokenizer_rejects_duplicate_name():
+    @register_tokenizer("tokenizer_under_test")
+    def _tok(text):
+        return set()
+
+    with pytest.raises(OnusConfigError, match="already registered"):
+        register_tokenizer("tokenizer_under_test")(_tok)
+
+
 def test_get_tokenizer_unknown_raises_config_error():
     with pytest.raises(OnusConfigError, match="unknown tokenizer"):
         get_tokenizer("nope")
+
+
+def test_registries_are_isolated_between_tests():
+    """Proves the autouse fixture works: the previous tests' entries are gone."""
+    assert "loader_under_test" not in registry.LOADERS
+    assert "tokenizer_under_test" not in registry.TOKENIZERS
+    assert "dummy_grader" not in registry.GRADERS
 ```
 
 - [ ] **Step 2: Run to verify it fails**
@@ -599,7 +668,7 @@ def build_grader(spec: Mapping[str, Any]) -> Grader:
 - [ ] **Step 4: Run to verify it passes**
 
 Run: `uv run pytest tests/test_registry.py -v`
-Expected: PASS, 10 tests
+Expected: PASS, 17 tests
 
 - [ ] **Step 5: Commit**
 
