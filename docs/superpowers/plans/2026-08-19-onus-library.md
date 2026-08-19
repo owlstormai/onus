@@ -1256,8 +1256,8 @@ primary constructor:
         raise Unevaluable(
             obs.item_id, grader, key,
             message=(
-                f"item {obs.item_id!r}: grader {grader!r} expected a list of ids for "
-                f"{key!r}, got {type(raw).__name__} {raw!r}"
+                f"item {obs.item_id!r}: grader {grader!r}: {key!r} must be a list "
+                f"of ids, got {type(raw).__name__} {raw!r}"
             ),
         )
 ```
@@ -1275,9 +1275,12 @@ def test_observed_ids_error_carries_the_item_and_grader():
     assert exc.value.missing == "retrieved_ids"
 ```
 
-The existing `test_observed_ids_rejects_a_bare_string` matches on
-`"must be a list of ids, got str"`; the new message keeps that substring, but verify
-rather than assume. Run `uv run pytest tests/test_graders_shared.py -v` — expect 10.
+Two existing tests match on `"must be a list of ids"` against this code path —
+`test_observed_ids_rejects_a_bare_string` here and
+`test_recall_rejects_a_bare_string_retrieval` in `tests/test_graders_retrieval.py`.
+The wording above keeps that substring contiguous so both continue to pass; verify
+rather than assume, and if either fails, fix the message rather than the test.
+Run `uv run pytest tests/test_graders_shared.py -v` — expect 10.
 
 - [ ] **Step 0b: Harden `build_grader` against constructor errors**
 
