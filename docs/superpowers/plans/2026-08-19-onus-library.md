@@ -179,6 +179,17 @@ git commit -m "feat: project scaffold"
 - Create: `src/onus/types.py`
 - Test: `tests/test_types.py`
 
+> **Amended after code review.** The shipped module differs from the code blocks
+> below in three accepted ways: (a) a shared `OnusError` base that the three error
+> types inherit from, so the command line catches one name rather than a tuple that
+> can go stale; (b) `Unevaluable`'s `item_id` / `grader` / `missing` are `str | None`
+> plus a `malformed_trace(message)` named constructor, replacing the `"<trace>"`
+> string sentinels; (c) an expanded `status` docstring stating that partial credit
+> reads as `"fail"` per item and that gating must use `score`. Four regression tests
+> were added covering the `OnusError` base, the `Protocol` / `ClassVar` interaction
+> that every later grader relies on, `Verdict`'s frozen-ness, and the `labels`
+> default factory. Read `src/onus/types.py` for the authoritative version.
+
 - [ ] **Step 1: Write the failing tests**
 
 `tests/test_types.py`:
@@ -3036,20 +3047,15 @@ def load_trace(path: str | Path) -> dict[str, Observation]:
         try:
             record = json.loads(line)
         except json.JSONDecodeError as exc:
-            raise Unevaluable(
-                "<trace>", "load_trace", "<json>",
-                message=f"{path}: line {lineno} is not valid JSON: {exc}",
+            raise Unevaluable.malformed_trace(
+                f"{path}: line {lineno} is not valid JSON: {exc}"
             ) from exc
         item_id = record.pop("item_id", None)
         if not isinstance(item_id, str) or not item_id:
-            raise Unevaluable(
-                "<trace>", "load_trace", "item_id",
-                message=f"{path}: line {lineno} has no 'item_id'",
-            )
+            raise Unevaluable.malformed_trace(f"{path}: line {lineno} has no 'item_id'")
         if item_id in out:
-            raise Unevaluable(
-                item_id, "load_trace", "item_id",
-                message=f"{path}: line {lineno} duplicates item_id {item_id!r}",
+            raise Unevaluable.malformed_trace(
+                f"{path}: line {lineno} duplicates item_id {item_id!r}"
             )
         out[item_id] = Observation(item_id=item_id, data=record)
     return out
@@ -3658,7 +3664,7 @@ from onus.config import Config, load_config
 from onus.grade import GradeReport, grade, load_trace
 from onus.registry import get_loader
 from onus.report import badge_payload, write_all
-from onus.types import EmptyMetric, Item, OnusConfigError, Unevaluable
+from onus.types import Item, OnusError
 
 EXIT_OK, EXIT_GATE_FAILED, EXIT_BROKEN = 0, 1, 2
 
@@ -3751,7 +3757,9 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {"grade": _run_grade, "explain": _run_explain, "badges": _run_badges}
     try:
         return handlers[args.command](args)
-    except (OnusConfigError, Unevaluable, EmptyMetric) as exc:
+    except OnusError as exc:
+        # One base covers configuration errors, unevaluable items, and empty
+        # metrics. A tuple here would go stale the first time a fourth is added.
         print(f"onus: {type(exc).__name__}: {exc}", file=sys.stderr)
         return EXIT_BROKEN
 
@@ -4017,6 +4025,7 @@ Add these imports beside the existing ones:
 import importlib
 
 from onus.drive import AnswerFn, drive
+from onus.types import OnusConfigError
 ```
 
 Add this resolver above `_build_parser`:
@@ -4115,6 +4124,7 @@ def test_public_exports():
         "Verdict",
         "Unevaluable",
         "OnusConfigError",
+        "OnusError",
         "EmptyMetric",
         "load_config",
         "grade",
@@ -4182,6 +4192,7 @@ from onus.types import (
     Item,
     Observation,
     OnusConfigError,
+    OnusError,
     Unevaluable,
     Verdict,
 )
@@ -4200,6 +4211,7 @@ __all__ = [
     "MetricSpec",
     "Observation",
     "OnusConfigError",
+    "OnusError",
     "Unevaluable",
     "Verdict",
     "__version__",
