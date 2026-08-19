@@ -52,9 +52,9 @@ def test_containment_unknown_tokenizer_fails_at_construction():
 
 
 def test_containment_accepts_a_registered_custom_tokenizer():
-    from onus.registry import TOKENIZERS
+    from onus.registry import TOKENIZERS, register_tokenizer
 
-    TOKENIZERS["first_letters"] = lambda text: {w[0] for w in text.split() if w}
+    register_tokenizer("first_letters")(lambda text: {w[0] for w in text.split() if w})
     try:
         item = Item(id="i", expect={"grounded": True})
         obs = _obs([{"id": "a", "claim": "alpha beta", "source_text": "apple banana"}])
@@ -67,3 +67,12 @@ def test_containment_claim_with_no_usable_tokens_scores_zero():
     item = Item(id="i", expect={"grounded": True})
     obs = _obs([{"id": "a", "claim": "!!!", "source_text": "anything"}])
     assert LexicalContainment()(item, obs).score == 0.0
+
+
+def test_containment_detail_distinguishes_unparseable_from_unsupported():
+    """A reader must be able to tell "no support found" from "could not read it"."""
+    item = Item(id="i", expect={"grounded": True})
+    obs = _obs([{"id": "a", "claim": "!!!", "source_text": "anything"}])
+    v = LexicalContainment()(item, obs)
+    assert v.score == 0.0
+    assert "1 had no tokenizable text" in v.detail

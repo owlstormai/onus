@@ -1,4 +1,4 @@
-"""Three citation graders that measure three different things.
+"""Four citation graders that measure four different things.
 
 The consumer repositories each ship something called "faithfulness" and each means
 something else by it. Onus names them apart:
@@ -6,8 +6,10 @@ something else by it. Onus names them apart:
   citation_subset      cited documents lie inside the expected supporting set
   excerpt_verbatim     each quoted excerpt is a literal substring of its source
   claim_support_mean   mean of the per-claim support scores the system recorded
+  lexical_containment  fraction of each claim's tokens found in its cited evidence,
+                       computed by Onus rather than reported by the system
 
-Onus ships no grader named `faithfulness`. Collapsing these three is how a harness
+Onus ships no grader named `faithfulness`. Collapsing these four is how a harness
 starts lying about what it verified.
 """
 
@@ -212,21 +214,26 @@ class LexicalContainment:
         if not citations:
             return Verdict(self.name, item.id, 0.0, "no citations to score")
         scores: list[float] = []
+        empty = 0
         for i, c in enumerate(citations):
             for key in ("claim", "source_text"):
                 if key not in c or c[key] is None:
                     raise Unevaluable(item.id, self.name, f"citations[{i}].{key}")
             claim_tokens = tokenize(str(c["claim"]))
             if not claim_tokens:
+                # Scored, not skipped, and not fatal. Excluding it would let a system
+                # shrink its own denominator by emitting claims that tokenize to
+                # nothing; raising would make one unparseable claim abort the run.
+                empty += 1
                 scores.append(0.0)
                 continue
             evidence_tokens = tokenize(str(c["source_text"]))
             scores.append(len(claim_tokens & evidence_tokens) / len(claim_tokens))
         score = sum(scores) / len(scores)
-        return Verdict(
-            self.name,
-            item.id,
-            score,
+        detail = (
             f"mean containment {score:.4f} over {len(scores)} claims "
-            f"(tokenizer {self.tokenizer!r})",
+            f"(tokenizer {self.tokenizer!r})"
         )
+        if empty:
+            detail += f"; {empty} had no tokenizable text and scored 0"
+        return Verdict(self.name, item.id, score, detail)

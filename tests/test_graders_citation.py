@@ -1,6 +1,11 @@
 import pytest
 
-from onus.graders.citation import CitationSubset, ClaimSupportMean, ExcerptVerbatim
+from onus.graders.citation import (
+    CitationSubset,
+    ClaimSupportMean,
+    ExcerptVerbatim,
+    LexicalContainment,
+)
 from onus.types import Item, Observation, OnusConfigError, Unevaluable
 
 
@@ -192,6 +197,7 @@ def test_all_citation_graders_are_deterministic():
     assert CitationSubset.deterministic is True
     assert ExcerptVerbatim.deterministic is True
     assert ClaimSupportMean.deterministic is True
+    assert LexicalContainment.deterministic is True
 
 
 def test_citation_subset_honours_an_overridden_expect_key():
