@@ -1933,11 +1933,22 @@ def test_containment_unevaluable_without_claim_text():
     assert exc.value.missing == "citations[0].claim"
 
 
-def test_containment_unknown_tokenizer_is_a_config_error():
-    item = Item(id="i", expect={"grounded": True})
-    obs = _obs([{"id": "a", "claim": "x y", "source_text": "x y"}])
+def test_containment_unknown_tokenizer_fails_at_construction():
+    """At config load, not on the first item — and not silently if all items skip."""
     with pytest.raises(OnusConfigError, match="unknown tokenizer"):
-        LexicalContainment(tokenizer="nope")(item, obs)
+        LexicalContainment(tokenizer="nope")
+
+
+def test_containment_accepts_a_registered_custom_tokenizer():
+    from onus.registry import TOKENIZERS
+
+    TOKENIZERS["first_letters"] = lambda text: {w[0] for w in text.split() if w}
+    try:
+        item = Item(id="i", expect={"grounded": True})
+        obs = _obs([{"id": "a", "claim": "alpha beta", "source_text": "apple banana"}])
+        assert LexicalContainment(tokenizer="first_letters")(item, obs).score == 1.0
+    finally:
+        del TOKENIZERS["first_letters"]
 
 
 def test_containment_claim_with_no_usable_tokens_scores_zero():
@@ -1979,6 +1990,13 @@ class LexicalContainment:
     reads: ClassVar[tuple[str, ...]] = ("citations",)
     deterministic: ClassVar[bool] = True
 
+    def __post_init__(self) -> None:
+        # Resolve the name now, at config load, and discard the result. Looking it
+        # up only inside __call__ would defer a typo to the first non-skipped item —
+        # and if every item happened to be skipped, the typo would never surface at
+        # all, reappearing later as a confusing all-skipped empty metric.
+        get_tokenizer(self.tokenizer)
+
     def __call__(self, item: Item, obs: Observation) -> Verdict:
         if not item.expect.get(self.expect_key):
             return Verdict(self.name, item.id, None, "item is not expected to be grounded")
@@ -1991,11 +2009,11 @@ class LexicalContainment:
             for key in ("claim", "source_text"):
                 if key not in c or c[key] is None:
                     raise Unevaluable(item.id, self.name, f"citations[{i}].{key}")
-            claim_tokens = tokenize(c["claim"])
+            claim_tokens = tokenize(str(c["claim"]))
             if not claim_tokens:
                 scores.append(0.0)
                 continue
-            evidence_tokens = tokenize(c["source_text"])
+            evidence_tokens = tokenize(str(c["source_text"]))
             scores.append(len(claim_tokens & evidence_tokens) / len(claim_tokens))
         score = sum(scores) / len(scores)
         return Verdict(
@@ -2023,7 +2041,7 @@ __all__ = ["citation", "retrieval", "routing", "tokenize"]
 - [ ] **Step 9: Run both test modules to verify they pass**
 
 Run: `uv run pytest tests/test_tokenize.py tests/test_graders_containment.py -v`
-Expected: PASS, 10 tests
+Expected: PASS, 11 tests
 
 - [ ] **Step 10: Commit**
 
