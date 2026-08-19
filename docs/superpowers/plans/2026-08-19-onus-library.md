@@ -1242,7 +1242,44 @@ git commit -m "feat: recall@k and reciprocal-rank graders"
 > escaping the command line's `except OnusError`. Step 0 closes it generally;
 > `ExpectLabel.__post_init__` closes it specifically, with a better message.
 
-- [ ] **Step 0: Harden `build_grader` against constructor errors**
+- [ ] **Step 0a: Preserve the structured fields on `observed_ids`' error**
+
+Task 5's review noted that `observed_ids` raises via `Unevaluable.malformed_trace`,
+which is documented for cases with no item and no grader to name — but here both are
+in hand, and discarding them leaves `.item_id` and `.grader` as `None` on an exception
+that could carry them. Nothing reads those fields yet; the command line's error
+reporting will. In `src/onus/graders/_shared.py`, change `observed_ids`' raise to the
+primary constructor:
+
+```python
+    if not isinstance(raw, (list, tuple)):
+        raise Unevaluable(
+            obs.item_id, grader, key,
+            message=(
+                f"item {obs.item_id!r}: grader {grader!r} expected a list of ids for "
+                f"{key!r}, got {type(raw).__name__} {raw!r}"
+            ),
+        )
+```
+
+Add to `tests/test_graders_shared.py`:
+
+```python
+def test_observed_ids_error_carries_the_item_and_grader():
+    """The command line's error reporting will read these fields."""
+    obs = Observation(item_id="G-001", data={"retrieved_ids": "policy-42"})
+    with pytest.raises(Unevaluable) as exc:
+        observed_ids(obs, "retrieval_recall_at_k", "retrieved_ids")
+    assert exc.value.item_id == "G-001"
+    assert exc.value.grader == "retrieval_recall_at_k"
+    assert exc.value.missing == "retrieved_ids"
+```
+
+The existing `test_observed_ids_rejects_a_bare_string` matches on
+`"must be a list of ids, got str"`; the new message keeps that substring, but verify
+rather than assume. Run `uv run pytest tests/test_graders_shared.py -v` — expect 10.
+
+- [ ] **Step 0b: Harden `build_grader` against constructor errors**
 
 Add to `tests/test_registry.py`:
 
