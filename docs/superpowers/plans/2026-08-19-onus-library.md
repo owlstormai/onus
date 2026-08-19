@@ -62,7 +62,7 @@ Also: the spec quotes ZKicks' existing seam as `AnswerFn = Callable[[str], Answe
 ## Task 1: Project scaffold
 
 **Files:**
-- Create: `pyproject.toml`, `LICENSE`, `src/onus/__init__.py`, `tests/test_package.py`
+- Create: `pyproject.toml`, `LICENSE`, `README.md` (stub), `src/onus/__init__.py`, `tests/test_package.py`
 
 - [ ] **Step 1: Write the failing test**
 
@@ -96,7 +96,7 @@ dependencies = ["pyyaml>=6.0"]
 [project.scripts]
 onus = "onus.cli:main"
 
-[project.optional-dependencies]
+[dependency-groups]
 dev = ["pytest>=8.0"]
 
 [build-system]
@@ -145,15 +145,29 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-- [ ] **Step 6: Run the test to verify it passes**
+- [ ] **Step 6: Write a `README.md` stub**
+
+`pyproject.toml` points `readme` at this file, so the package cannot build without
+it. Task 18 replaces it with the real thing.
+
+```markdown
+# Onus
+
+**The burden of proof is on the answer.**
+
+A retrieval-augmented generation eval harness with continuous-integration
+regression gates. Under construction.
+```
+
+- [ ] **Step 7: Run the test to verify it passes**
 
 Run: `uv run pytest tests/test_package.py -v`
 Expected: PASS
 
-- [ ] **Step 7: Commit**
+- [ ] **Step 8: Commit**
 
 ```bash
-git add pyproject.toml LICENSE src/onus/__init__.py tests/test_package.py
+git add pyproject.toml LICENSE README.md src/onus/__init__.py tests/test_package.py
 git commit -m "feat: project scaffold"
 ```
 
@@ -4083,8 +4097,7 @@ git commit -m "feat: optional python driver and the run subcommand"
 ## Task 18: Public exports and README
 
 **Files:**
-- Modify: `src/onus/__init__.py`
-- Create: `README.md`
+- Modify: `src/onus/__init__.py`, `README.md` (replaces the Task 1 stub)
 - Test: `tests/test_public_api.py`
 
 - [ ] **Step 1: Write the failing test**
