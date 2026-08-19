@@ -1,6 +1,19 @@
+import dataclasses
+from dataclasses import dataclass
+from typing import ClassVar
+
 import pytest
 
-from onus.types import EmptyMetric, Item, Observation, OnusConfigError, Unevaluable, Verdict
+from onus.types import (
+    EmptyMetric,
+    Grader,
+    Item,
+    Observation,
+    OnusConfigError,
+    OnusError,
+    Unevaluable,
+    Verdict,
+)
 
 
 def test_item_defaults_to_no_tags():
@@ -53,12 +66,45 @@ def test_verdict_rejects_score_outside_unit_interval():
         Verdict("g", "i", -0.1, "bad")
 
 
-def test_unevaluable_message_can_be_overridden():
-    exc = Unevaluable("<trace>", "load_trace", "item_id", message="t.jsonl: line 2 has no 'item_id'")
+def test_malformed_trace_carries_only_a_message():
+    exc = Unevaluable.malformed_trace("t.jsonl: line 2 has no 'item_id'")
     assert str(exc) == "t.jsonl: line 2 has no 'item_id'"
-    assert exc.item_id == "<trace>"
+    assert exc.item_id is None
+    assert exc.grader is None
+    assert exc.missing is None
 
 
 def test_errors_are_distinct_exception_types():
     assert not issubclass(Unevaluable, OnusConfigError)
     assert not issubclass(EmptyMetric, OnusConfigError)
+
+
+def test_all_errors_share_the_onus_error_base():
+    for cls in (OnusConfigError, Unevaluable, EmptyMetric):
+        assert issubclass(cls, OnusError)
+
+
+def test_frozen_dataclass_with_classvar_fields_satisfies_grader_protocol():
+    """Every concrete grader in later tasks has this shape. Pin the behaviour."""
+
+    @dataclass(frozen=True)
+    class FakeGrader:
+        k: int = 3
+        name: ClassVar[str] = "fake"
+        reads: ClassVar[tuple[str, ...]] = ("answer_text",)
+        deterministic: ClassVar[bool] = True
+
+        def __call__(self, item: Item, obs: Observation) -> Verdict:
+            return Verdict(self.name, item.id, 1.0, "ok")
+
+    assert isinstance(FakeGrader(), Grader)
+
+
+def test_verdict_is_frozen():
+    verdict = Verdict("g", "i", 1.0, "ok")
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        verdict.score = 0.0  # type: ignore[misc]
+
+
+def test_each_verdict_gets_its_own_labels_dict():
+    assert Verdict("g", "i", 1.0, "ok").labels is not Verdict("g", "j", 1.0, "ok").labels

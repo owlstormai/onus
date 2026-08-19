@@ -8,18 +8,29 @@ from typing import Any, Literal, Mapping, Protocol, runtime_checkable
 Status = Literal["pass", "fail", "skip"]
 
 
-class OnusConfigError(Exception):
+class OnusError(Exception):
+    """Base for every error Onus raises deliberately. The command line catches this."""
+
+
+class OnusConfigError(OnusError):
     """The configuration is invalid. Raised at load time; exits 2."""
 
 
-class Unevaluable(Exception):
+class Unevaluable(OnusError):
     """An item expects something the trace did not record. An integration bug; exits 2.
 
-    `message` overrides the composed sentence, for structural trace problems where
-    "needs observation key" would read as nonsense.
+    `message` overrides the composed sentence. Prefer the `malformed_trace`
+    constructor for structural problems with the trace file itself, where there is
+    no item and no grader to name and "needs observation key" would read as nonsense.
     """
 
-    def __init__(self, item_id: str, grader: str, missing: str, message: str | None = None) -> None:
+    def __init__(
+        self,
+        item_id: str | None,
+        grader: str | None,
+        missing: str | None,
+        message: str | None = None,
+    ) -> None:
         super().__init__(
             message
             or (
@@ -31,8 +42,13 @@ class Unevaluable(Exception):
         self.grader = grader
         self.missing = missing
 
+    @classmethod
+    def malformed_trace(cls, message: str) -> "Unevaluable":
+        """The trace file is structurally wrong — no item or grader is implicated."""
+        return cls(None, None, None, message=message)
 
-class EmptyMetric(Exception):
+
+class EmptyMetric(OnusError):
     """A metric had nothing to aggregate. An empty denominator is never a score; exits 2."""
 
     def __init__(self, metric: str, reason: str) -> None:
@@ -97,6 +113,13 @@ class Verdict:
 
     @property
     def status(self) -> Status:
+        """A binary view for exact-match graders and report tables.
+
+        Partial credit reads as "fail": a fractional grader scoring 0.83 gets
+        `"fail"` here, because the item did not fully satisfy its expectation.
+        Aggregation and gating must therefore use `score`, never `status` — the
+        real bar for a fractional metric is the aggregate gate, not any one item.
+        """
         if self.score is None:
             return "skip"
         return "pass" if self.score >= 1.0 else "fail"
