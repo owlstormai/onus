@@ -2272,6 +2272,24 @@ git commit -m "feat: registered tokenizers and lexical containment grader"
 - Modify: `src/onus/graders/__init__.py`
 - Test: `tests/test_graders_abstention.py`
 
+> **Amended after code review.** The spec reviewer constructed ten legitimate,
+> confident business answers and the marker list scored **eight of them as perfect
+> abstentions**. An earlier pass had removed bare words like `"decline"`, but that
+> treated the symptom: substring matching has no notion of *who a phrase is about*.
+> A real abstention is first-person about the responder — *I* don't have it, *the
+> corpus* doesn't contain it — while every counterexample used the identical phrase
+> about the subject matter (`"The subsidiary doesn't have any related-party
+> transactions"`, `"No evidence of foreign leaks was found"`, `"Auditors cannot tell
+> which vendor caused the delay"`). Every marker now carries a frame: a responder
+> pronoun, a reference to the evidence, or the act of answering. A guard test
+> enforces that rule structurally so the inversion cannot return, and ten
+> parametrised regression tests pin the specific answers that used to fool it. The
+> module docstring now also says where the reliable signal lives: prefer
+> `expect_route` and gate on abstention precision and recall over the `abstained`
+> class, since a field the system sets deliberately cannot be confused with a phrase
+> that happens to appear in prose. Read `src/onus/graders/abstention.py` for the
+> authoritative version.
+
 - [ ] **Step 1: Write the failing tests**
 
 `tests/test_graders_abstention.py`:
@@ -2480,6 +2498,22 @@ git commit -m "feat: abstention decline grader"
 - Create: `src/onus/graders/trajectory.py`
 - Modify: `src/onus/graders/__init__.py`
 - Test: `tests/test_graders_trajectory.py`
+
+> **Amended after code review.** Two reproduced defects, and one inconsistency of
+> mine that caused the second. (a) `json.loads` accepts `42` and `[1, 2]`, which then
+> reached `.get()` and raised `AttributeError` — not an `OnusError`, so it escaped the
+> command line's handler; a non-object line now returns a failed verdict, the same
+> shape-check `citation.py` already performs. (b) An unrecognised error shape reported
+> **zero errors**: three events shaped `{"event": "tool_result", "status": "error"}`
+> scored `1.0` with the detail reading `0 errored results`, so a trajectory that failed
+> three times graded clean. That is invisible rather than loud, which makes it worse
+> than a crash. The root cause was mine: the event *names* were configurable while the
+> error *shape* was hardcoded, so a consumer could rename `event` to `kind` and still
+> hit a hole they could not configure around. The schema is now fixed and documented,
+> with adaptation pushed to the consumer's trace-emission step — the same call the
+> library already makes for excerpt whitespace and golden-set shapes. `event_key`,
+> `tool_call_event`, `tool_result_event` and `final_event` are gone. Read
+> `src/onus/graders/trajectory.py` for the authoritative version.
 
 - [ ] **Step 1: Write the failing tests**
 
