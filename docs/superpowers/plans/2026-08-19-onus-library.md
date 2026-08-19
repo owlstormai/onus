@@ -2060,6 +2060,35 @@ def test_declines_unevaluable_without_answer_text():
 def test_default_marker_list_is_non_empty_and_lowercase():
     assert len(DEFAULT_DECLINE_MARKERS) >= 20
     assert all(m == m.lower() for m in DEFAULT_DECLINE_MARKERS)
+
+
+def test_no_default_marker_is_a_bare_word_that_a_real_answer_could_contain():
+    """A marker must only appear in a declining answer.
+
+    "decline" would match "revenue declined 12%" and "insufficient" would match
+    "insufficient inventory", scoring a confident wrong answer as a clean
+    abstention — the exact inversion this grader exists to catch.
+    """
+    for trap in ("decline", "insufficient", "no", "unknown", "unclear"):
+        assert trap not in DEFAULT_DECLINE_MARKERS
+
+
+def test_a_confident_answer_mentioning_a_decline_is_not_an_abstention():
+    """The regression that motivates the marker list's shape."""
+    item = Item(id="i", expect={"abstain": True})
+    v = AbstentionDeclines()(item, _obs("Revenue declined 12% in Q3 to $712,859."))
+    assert v.score == 0.0, "a business decline is not a refusal to answer"
+
+
+def test_a_confident_answer_mentioning_insufficient_stock_is_not_an_abstention():
+    item = Item(id="i", expect={"abstain": True})
+    v = AbstentionDeclines()(item, _obs("Insufficient inventory caused 14 backorders."))
+    assert v.score == 0.0
+
+
+def test_an_explicit_first_person_decline_still_counts():
+    item = Item(id="i", expect={"abstain": True})
+    assert AbstentionDeclines()(item, _obs("I decline to answer that.")).score == 1.0
 ```
 
 - [ ] **Step 2: Run to verify it fails**
@@ -2087,6 +2116,11 @@ from typing import ClassVar
 from onus.registry import register_grader
 from onus.types import Item, Observation, Verdict
 
+# Every marker must be a phrase that only a *declining* answer would contain.
+# Bare words are the trap: "decline" matches "revenue declined 12%" and
+# "insufficient" matches "insufficient inventory", so a system that confidently
+# answered a question it should have refused would score a perfect abstention.
+# Prefer a phrase with a first-person or existential frame.
 DEFAULT_DECLINE_MARKERS: tuple[str, ...] = (
     "don't have",
     "do not have",
@@ -2094,6 +2128,7 @@ DEFAULT_DECLINE_MARKERS: tuple[str, ...] = (
     "no data",
     "no record",
     "not in the data",
+    "not in the corpus",
     "outside the data",
     "can't answer",
     "cannot answer",
@@ -2109,8 +2144,10 @@ DEFAULT_DECLINE_MARKERS: tuple[str, ...] = (
     "no evidence",
     "rather not guess",
     "can't help with that",
-    "decline",
-    "insufficient",
+    "i decline",
+    "must decline",
+    "insufficient information",
+    "insufficient evidence",
 )
 
 
@@ -2154,7 +2191,7 @@ __all__ = ["abstention", "citation", "retrieval", "routing", "tokenize"]
 - [ ] **Step 5: Run to verify it passes**
 
 Run: `uv run pytest tests/test_graders_abstention.py -v`
-Expected: PASS, 8 tests
+Expected: PASS, 12 tests
 
 - [ ] **Step 6: Commit**
 
