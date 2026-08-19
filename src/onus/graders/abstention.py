@@ -1,10 +1,19 @@
 """Abstention grading: did the system decline when it should have?
 
-Deliberately narrow. This grader checks only that a decline was expressed. The
-companion check — that the declining answer smuggled in no fabricated figures —
-needs a numeric parser that knows which digit strings in a domain are entity ids,
-model codes, or years, and that knowledge cannot live in a shared library. A
-consumer registers its own grader for that half.
+Deliberately narrow, in two respects.
+
+First, this grader checks only that a decline was *expressed*. The companion check —
+that a declining answer smuggled in no fabricated figures — needs a numeric parser
+that knows which digit strings in a domain are entity ids, model codes, or years,
+and that knowledge cannot live in a shared library. A consumer registers its own
+grader for that half. So "I don't have that, but revenue was probably $700k" scores
+1.0 here, and that is intentional, not an oversight.
+
+Second, matching prose is a heuristic and always will be. Where the system emits a
+structured routing decision, prefer `expect_route` and gate on abstention precision
+and recall over the `abstained` class — a field the system sets deliberately cannot
+be confused with a phrase that happens to appear in an answer. Use this grader when
+there is no such field to read.
 """
 
 from __future__ import annotations
@@ -16,38 +25,52 @@ from onus.graders._shared import applies
 from onus.registry import register_grader
 from onus.types import Item, Observation, Verdict
 
-# Every marker must be a phrase that only a *declining* answer would contain.
-# Bare words are the trap: "decline" matches "revenue declined 12%" and
-# "insufficient" matches "insufficient inventory", so a system that confidently
-# answered a question it should have refused would score a perfect abstention.
-# Prefer a phrase with a first-person or existential frame.
+# Every marker must be framed: it must refer to the responder ("i", "we"), to the
+# evidence ("the data", "the corpus", "the documents", "the provided"), or to the act
+# of answering. Unframed phrases invert the metric, because the same words describe
+# the subject matter just as naturally as they describe a refusal — "the subsidiary
+# doesn't have any related-party transactions" is a confident answer, not a decline.
+# A guard test below enforces the framing rule on every marker.
 DEFAULT_DECLINE_MARKERS: tuple[str, ...] = (
-    "don't have",
-    "do not have",
-    "doesn't have",
-    "no data",
-    "no record",
+    "i don't have",
+    "i do not have",
+    "we don't have",
+    "we do not have",
+    "i don't know",
+    "i do not know",
+    "we don't know",
+    "we do not know",
+    "i can't answer",
+    "i cannot answer",
+    "cannot answer",
+    "can't answer",
+    "unable to answer",
+    "not able to answer",
+    "i can't tell",
+    "i cannot tell",
+    "i decline",
+    "we decline",
     "not in the data",
     "not in the corpus",
+    "not in the documents",
+    "not in the provided",
     "outside the data",
-    "can't answer",
-    "cannot answer",
-    "can't tell",
-    "cannot tell",
-    "unable to",
-    "not able to",
-    "don't know",
-    "do not know",
-    "doesn't cover",
-    "does not cover",
-    "no information",
-    "no evidence",
+    "outside the provided",
+    "the documents do not",
+    "the documents don't",
+    "the corpus does not",
+    "the corpus doesn't",
+    "no information in the",
+    "no data in the",
+    "no record in the",
+    "no evidence in the",
+    "cannot be determined from",
+    "can't be determined from",
+    "insufficient information to answer",
+    "insufficient evidence to answer",
     "rather not guess",
     "can't help with that",
-    "i decline",
-    "must decline",
-    "insufficient information",
-    "insufficient evidence",
+    "cannot help with that",
 )
 
 
