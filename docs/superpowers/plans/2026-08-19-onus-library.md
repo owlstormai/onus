@@ -730,8 +730,22 @@ git commit -m "feat: grader, loader, and tokenizer registries"
 ## Task 4: Default loaders
 
 **Files:**
-- Create: `src/onus/loaders.py`
-- Test: `tests/test_loaders.py`
+- Create: `src/onus/loaders.py`, `src/onus/files.py`
+- Test: `tests/test_loaders.py`, `tests/test_files.py`
+
+> **Amended after code review.** The review found that `path.read_text()` and
+> `yaml.safe_load` let `FileNotFoundError`, `IsADirectoryError`, and `yaml.YAMLError`
+> propagate raw, past the command line's `except OnusError` — so a mistyped path or one
+> unclosed bracket in a golden set produced a traceback instead of a clean exit 2. The
+> fix is a shared `src/onus/files.py` with `read_text(path, what)` and
+> `read_yaml(path, what)`, because five later call sites read user-supplied paths the
+> same way (`config.py`, `load_trace`, the `badges` command, the trajectory grader, and
+> the driver — all now route through it; Task 15 adds `ensure_dir` for writes). Also
+> corrected: the module docstring claimed laziness "avoids building a 300-item list
+> twice", which is false since `read_text` loads the whole file regardless; the two
+> loaders emitted inconsistent `where` spacing; and the root-mismatch check collapsed
+> four distinct failures into one message. Read `src/onus/loaders.py` and
+> `src/onus/files.py` for the authoritative version.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -851,10 +865,10 @@ These read Onus's own plain shapes. A consumer whose golden set has a different
 shape registers a short loader of its own rather than editing the golden set — see
 `register_loader`.
 
-Both loaders are generators, so validation errors surface during iteration rather
-than at call time. Every caller materializes with `list(...)` before grading starts,
-so a bad golden set still fails before any metric is computed — which is the
-property that matters. Streaming keeps a 300-item set from being built twice.
+Both loaders are generators because the shape is simpler, not for memory
+efficiency — `read_text` already loads the whole file. The fail-fast property, that
+a bad golden set fails before any metric is computed, depends on every caller
+materialising with `list(...)`; the loader does not enforce it on its own.
 """
 
 from __future__ import annotations
@@ -863,8 +877,7 @@ import json
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
-import yaml
-
+from onus.files import read_text, read_yaml
 from onus.registry import register_loader
 from onus.types import Item, OnusConfigError
 
@@ -890,21 +903,25 @@ def _item_from_mapping(raw: Any, where: str, seen: set[str]) -> Item:
 @register_loader("yaml")
 def load_yaml_items(path: str | Path, root: str = "items") -> Iterator[Item]:
     path = Path(path)
-    raw = yaml.safe_load(path.read_text())
-    if not isinstance(raw, Mapping) or not isinstance(raw.get(root), list):
+    raw = read_yaml(path, "golden set")
+    if not isinstance(raw, Mapping):
         raise OnusConfigError(
-            f"{path}: expected a mapping with a list under {root!r}"
+            f"{path}: expected a mapping at the top level, got {type(raw).__name__}"
         )
+    entries = raw.get(root)
+    if not isinstance(entries, list):
+        found = type(entries).__name__ if root in raw else "nothing"
+        raise OnusConfigError(f"{path}: expected a list under {root!r}, got {found}")
     seen: set[str] = set()
-    for i, entry in enumerate(raw[root]):
-        yield _item_from_mapping(entry, f"{path}:{root}[{i}]", seen)
+    for i, entry in enumerate(entries):
+        yield _item_from_mapping(entry, f"{path}: {root}[{i}]", seen)
 
 
 @register_loader("jsonl")
 def load_jsonl_items(path: str | Path) -> Iterator[Item]:
     path = Path(path)
     seen: set[str] = set()
-    for lineno, line in enumerate(path.read_text().splitlines(), start=1):
+    for lineno, line in enumerate(read_text(path, "golden set").splitlines(), start=1):
         if not line.strip():
             continue
         try:
@@ -917,7 +934,7 @@ def load_jsonl_items(path: str | Path) -> Iterator[Item]:
 - [ ] **Step 4: Run to verify it passes**
 
 Run: `uv run pytest tests/test_loaders.py -v`
-Expected: PASS, 10 tests
+Expected: PASS, 13 tests (plus 5 in `tests/test_files.py`)
 
 - [ ] **Step 5: Commit**
 
@@ -2287,10 +2304,15 @@ class TrajectoryBudget:
         if not item.expect.get(self.expect_key):
             return Verdict(self.name, item.id, None, "item does not ask for trajectory checking")
         path = Path(str(obs.require("trace_path", self.name)))
-        if not path.exists():
-            return Verdict(self.name, item.id, 0.0, f"no trajectory file at {path}")
+        try:
+            raw = path.read_text()
+        except OSError as exc:
+            # Missing, a directory, or unreadable. A grader judges what the system
+            # did, so an unusable trace is a failed verdict rather than a raised
+            # error — `path.exists()` alone would let a directory through to a crash.
+            return Verdict(self.name, item.id, 0.0, f"no readable trajectory file at {path}: {exc}")
         events: list[dict[str, Any]] = []
-        for lineno, line in enumerate(path.read_text().splitlines(), start=1):
+        for lineno, line in enumerate(raw.splitlines(), start=1):
             if not line.strip():
                 continue
             try:
@@ -2942,6 +2964,7 @@ from typing import Any, Mapping
 
 import yaml
 
+from onus.files import read_yaml
 from onus.metrics import AGGREGATIONS
 from onus.registry import build_grader
 from onus.types import Grader, OnusConfigError
@@ -3084,7 +3107,7 @@ def _check_determinism(
 
 
 def load_config(path: str | Path) -> Config:
-    raw = _require_mapping(yaml.safe_load(Path(path).read_text()), f"{path}")
+    raw = _require_mapping(read_yaml(path, "config"), f"{path}")
     loader = raw.get("loader")
     if not isinstance(loader, str) or not loader:
         raise OnusConfigError("'loader' must be a registered loader name")
@@ -3324,6 +3347,7 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 from onus.config import Config
+from onus.files import read_text
 from onus.metrics import aggregate
 from onus.types import Item, Observation, Unevaluable, Verdict
 
@@ -3346,7 +3370,7 @@ def load_trace(path: str | Path) -> dict[str, Observation]:
     """Read onus-trace.jsonl into observations keyed by item id."""
     path = Path(path)
     out: dict[str, Observation] = {}
-    for lineno, line in enumerate(path.read_text().splitlines(), start=1):
+    for lineno, line in enumerate(read_text(path, "trace file").splitlines(), start=1):
         if not line.strip():
             continue
         try:
@@ -3459,9 +3483,52 @@ git commit -m "feat: grade orchestration with positive-control enforcement at ga
 
 **Files:**
 - Create: `src/onus/report.py`
-- Test: `tests/test_report.py`
+- Modify: `src/onus/files.py`
+- Test: `tests/test_report.py`, `tests/test_files.py`
 
-- [ ] **Step 1: Write the failing tests**
+- [ ] **Step 0: Add `ensure_dir` to `src/onus/files.py`**
+
+This is the first task that writes files. `out_dir.mkdir(parents=True, exist_ok=True)`
+raises `OSError` on a read-only parent, or `FileExistsError` when the path exists as a
+file rather than a directory — neither is an `OnusError`, so a bad `--out` would crash
+with a traceback instead of exiting cleanly. Append to `src/onus/files.py`:
+
+```python
+def ensure_dir(path: str | Path, what: str) -> Path:
+    """Create a directory if needed, or raise OnusConfigError. Returns the path."""
+    path = Path(path)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise OnusConfigError(f"{path}: cannot create {what}: {exc}") from exc
+    return path
+```
+
+Add to `tests/test_files.py`:
+
+```python
+def test_ensure_dir_creates_nested_directories(tmp_path):
+    created = ensure_dir(tmp_path / "a" / "b", "out dir")
+    assert created.is_dir()
+
+
+def test_ensure_dir_is_idempotent(tmp_path):
+    ensure_dir(tmp_path / "a", "out dir")
+    assert ensure_dir(tmp_path / "a", "out dir").is_dir()
+
+
+def test_ensure_dir_on_an_existing_file_is_a_config_error(tmp_path):
+    clash = tmp_path / "a"
+    clash.write_text("i am a file")
+    with pytest.raises(OnusConfigError, match="cannot create out dir"):
+        ensure_dir(clash, "out dir")
+```
+
+and extend that module's import line to `from onus.files import ensure_dir, read_text, read_yaml`.
+
+Run `uv run pytest tests/test_files.py -v` — expect 8 passing.
+
+- [ ] **Step 1: Write the failing report tests**
 
 `tests/test_report.py`:
 
@@ -3574,7 +3641,7 @@ def test_history_appends_rather_than_overwrites(tmp_path):
     assert json.loads(lines[1])["metrics"]["recall_at_5"] == 0.5
 ```
 
-- [ ] **Step 2: Run to verify it fails**
+- [ ] **Step 2: Run to verify they fail**
 
 Run: `uv run pytest tests/test_report.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'onus.report'`
@@ -3595,6 +3662,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from onus.config import Config
+from onus.files import ensure_dir
 from onus.grade import GradeReport
 
 MAX_SUMMARY_FAILURES = 25
@@ -3627,7 +3695,7 @@ def badge_payload(
 
 
 def write_results(report: GradeReport, out_dir: Path) -> Path:
-    out_dir.mkdir(parents=True, exist_ok=True)
+    ensure_dir(out_dir, "output directory")
     path = out_dir / "results.json"
     path.write_text(
         json.dumps(
@@ -3659,7 +3727,7 @@ def write_results(report: GradeReport, out_dir: Path) -> Path:
 
 
 def write_summary(report: GradeReport, config: Config, out_dir: Path) -> Path:
-    out_dir.mkdir(parents=True, exist_ok=True)
+    ensure_dir(out_dir, "output directory")
     gates = {g.metric: g for g in config.gates}
     lines = ["# Onus results", "", "| Metric | Value | Gate |", "|---|---|---|"]
     for spec in config.metrics:
@@ -3697,8 +3765,7 @@ def write_summary(report: GradeReport, config: Config, out_dir: Path) -> Path:
 
 
 def write_badges(report: GradeReport, config: Config, out_dir: Path) -> list[Path]:
-    badge_dir = out_dir / "badges"
-    badge_dir.mkdir(parents=True, exist_ok=True)
+    badge_dir = ensure_dir(out_dir / "badges", "badge directory")
     written: list[Path] = []
     for gate in config.gates:
         payload = badge_payload(
@@ -3714,7 +3781,7 @@ def write_badges(report: GradeReport, config: Config, out_dir: Path) -> list[Pat
 
 
 def append_history(report: GradeReport, out_dir: Path, ran_at: str | None = None) -> Path:
-    out_dir.mkdir(parents=True, exist_ok=True)
+    ensure_dir(out_dir, "output directory")
     path = out_dir / "history.jsonl"
     row = {
         "ran_at": ran_at or datetime.now(UTC).isoformat(timespec="seconds"),
@@ -3735,7 +3802,7 @@ def write_all(report: GradeReport, config: Config, out_dir: Path) -> None:
     append_history(report, out_dir)
 ```
 
-- [ ] **Step 4: Run to verify it passes**
+- [ ] **Step 4: Run to verify they pass**
 
 Run: `uv run pytest tests/test_report.py -v`
 Expected: PASS, 12 tests
@@ -3743,7 +3810,7 @@ Expected: PASS, 12 tests
 - [ ] **Step 5: Commit**
 
 ```bash
-git add src/onus/report.py tests/test_report.py
+git add src/onus/report.py src/onus/files.py tests/test_report.py tests/test_files.py
 git commit -m "feat: results, summary, badges, and history reporting"
 ```
 
@@ -3966,10 +4033,11 @@ from pathlib import Path
 
 import onus.graders  # noqa: F401  - registers shipped graders, loaders, tokenizers
 from onus.config import Config, load_config
+from onus.files import ensure_dir, read_text
 from onus.grade import GradeReport, grade, load_trace
 from onus.registry import get_loader
 from onus.report import badge_payload, write_all
-from onus.types import Item, OnusError
+from onus.types import Item, OnusConfigError, OnusError
 
 EXIT_OK, EXIT_GATE_FAILED, EXIT_BROKEN = 0, 1, 2
 
@@ -4042,9 +4110,12 @@ def _run_explain(args: argparse.Namespace) -> int:
 
 def _run_badges(args: argparse.Namespace) -> int:
     config = load_config(args.config)
-    results = json.loads(Path(args.results).read_text())
-    badge_dir = Path(args.out) / "badges"
-    badge_dir.mkdir(parents=True, exist_ok=True)
+    raw = read_text(args.results, "results.json")
+    try:
+        results = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise OnusConfigError(f"{args.results}: not valid JSON: {exc}") from exc
+    badge_dir = ensure_dir(Path(args.out) / "badges", "badge directory")
     for gate in config.gates:
         payload = badge_payload(
             gate.metric,
@@ -4197,7 +4268,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from onus.types import Item
+from onus.files import ensure_dir
+from onus.types import Item, OnusConfigError
 
 
 @dataclass(frozen=True)
@@ -4232,9 +4304,13 @@ def drive(items: Iterable[Item], answer_fn: AnswerFn, trace_path: str | Path) ->
     continues: one broken item must not cost the whole report.
     """
     path = Path(trace_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_dir(path.parent, "trace directory")
     written = 0
-    with path.open("w") as fh:
+    try:
+        handle = path.open("w")
+    except OSError as exc:
+        raise OnusConfigError(f"{path}: cannot write trace file: {exc}") from exc
+    with handle as fh:
         for item in items:
             try:
                 row = answer_fn(item).to_row(item.id)
@@ -4330,8 +4406,10 @@ Add these imports beside the existing ones:
 import importlib
 
 from onus.drive import AnswerFn, drive
-from onus.types import OnusConfigError
 ```
+
+(`OnusConfigError` is already imported by the `badges` command, so no new type import
+is needed here.)
 
 Add this resolver above `_build_parser`:
 
