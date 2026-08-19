@@ -2620,7 +2620,7 @@ class TrajectoryBudget:
             # Missing, a directory, or unreadable. A grader judges what the system
             # did, so an unusable trace is a failed verdict rather than a raised
             # error — `path.exists()` alone would let a directory through to a crash.
-            return Verdict(self.name, item.id, 0.0, f"no readable trajectory file at {path}: {exc}")
+            return Verdict(self.name, item.id, 0.0, f"no trajectory file at {path}: {exc}")
         events: list[dict[str, Any]] = []
         for lineno, line in enumerate(raw.splitlines(), start=1):
             if not line.strip():
