@@ -82,6 +82,30 @@ def test_reciprocal_rank_absent_scores_zero():
     assert ReciprocalRank(k=5)(item, _obs(["a", "b"])).score == 0.0
 
 
+def test_recall_deduplicates_expected_documents():
+    """A duplicated expectation must not inflate the score.
+
+    Counted naively, ["a", "a", "b"] against a retrieval of ["a"] scores 2/3,
+    because the duplicate lands on both sides of the fraction. Distinct-document
+    recall is 1/2.
+    """
+    item = Item(id="i", expect={"doc_ids": ["a", "a", "b"]})
+    v = RecallAtK(k=5)(item, _obs(["a"]))
+    assert v.score == 0.5
+    assert "1/2" in v.detail
+
+
+def test_recall_coerces_ids_to_strings():
+    """A golden set is YAML and a trace is JSON; 7 and "7" are the same document."""
+    item = Item(id="i", expect={"doc_ids": [7]})
+    assert RecallAtK(k=5)(item, _obs(["7"])).score == 1.0
+
+
+def test_reciprocal_rank_coerces_ids_to_strings():
+    item = Item(id="i", expect={"doc_ids": [7]})
+    assert ReciprocalRank(k=5)(item, _obs(["7"])).score == 1.0
+
+
 def test_graders_declare_themselves_deterministic():
     assert RecallAtK.deterministic is True
     assert ReciprocalRank.deterministic is True

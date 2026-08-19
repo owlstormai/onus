@@ -23,10 +23,14 @@ class RecallAtK:
     deterministic: ClassVar[bool] = True
 
     def __call__(self, item: Item, obs: Observation) -> Verdict:
-        expected = list(item.expect.get(_EXPECT_KEY) or [])
+        # Deduplicated, order preserved. A golden set with an accidental duplicate
+        # would otherwise inflate the score: ["a", "a", "b"] against a retrieval of
+        # ["a"] counts the duplicate on both sides of the fraction and reports 2/3
+        # where distinct-document recall is 1/2.
+        expected = list(dict.fromkeys(str(d) for d in item.expect.get(_EXPECT_KEY) or []))
         if not expected:
             return Verdict(self.name, item.id, None, "item expects no documents")
-        got = list(obs.require("retrieved_ids", self.name))[: self.k]
+        got = [str(d) for d in obs.require("retrieved_ids", self.name)][: self.k]
         hits = [d for d in expected if d in got]
         missing = [d for d in expected if d not in got]
         score = len(hits) / len(expected)
@@ -49,10 +53,10 @@ class ReciprocalRank:
     deterministic: ClassVar[bool] = True
 
     def __call__(self, item: Item, obs: Observation) -> Verdict:
-        expected = set(item.expect.get(_EXPECT_KEY) or [])
+        expected = {str(d) for d in item.expect.get(_EXPECT_KEY) or []}
         if not expected:
             return Verdict(self.name, item.id, None, "item expects no documents")
-        got = list(obs.require("retrieved_ids", self.name))[: self.k]
+        got = [str(d) for d in obs.require("retrieved_ids", self.name)][: self.k]
         rank = next((i for i, d in enumerate(got, start=1) if d in expected), None)
         if rank is None:
             return Verdict(self.name, item.id, 0.0, f"no expected doc in top-{self.k}")
