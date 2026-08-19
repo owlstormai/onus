@@ -948,8 +948,22 @@ git commit -m "feat: default yaml and jsonl golden-set loaders"
 ## Task 5: Retrieval graders
 
 **Files:**
-- Create: `src/onus/graders/__init__.py`, `src/onus/graders/retrieval.py`
-- Test: `tests/test_graders_retrieval.py`, `tests/test_loaders.py`
+- Create: `src/onus/graders/__init__.py`, `src/onus/graders/retrieval.py`, `src/onus/graders/_shared.py`
+- Test: `tests/test_graders_retrieval.py`, `tests/test_graders_shared.py`, `tests/test_loaders.py`
+
+> **Amended after code review.** Three gaps, all fixed. (a) Neither grader checked
+> that `doc_ids` or `retrieved_ids` was a list, and because strings are iterable
+> `doc_ids: policy-42` — a missing pair of brackets in YAML — graded *per character*,
+> reporting a perfect retrieval as `0/9 expected docs in top-5; missing ['p','o','l',
+> 'i','c','y','-','4','2']`. Input handling now lives in `src/onus/graders/_shared.py`
+> (`expected_ids`, `observed_ids`), shared with `citation_subset`, which reads the same
+> expectation key. A bad expectation is an `OnusConfigError` (the golden set is wrong);
+> a bad trace value is `Unevaluable.malformed_trace` (the system recorded something
+> unusable). (b) `_EXPECT_KEY` was a module constant that `build_grader` could never
+> override, unlike every other grader's `expect_key` field — now a field on both
+> classes. (c) `k` was unvalidated, and Python slice semantics make `k=-1` mean "all
+> but the last element" rather than an error, so a typo'd `k` would silently misgrade
+> a whole run. Read the source for the authoritative version.
 
 - [ ] **Step 0: Pin each of the loader's root-check branches**
 
@@ -1518,7 +1532,7 @@ Three distinct metrics that the three consumer repos each call "faithfulness". T
 import pytest
 
 from onus.graders.citation import CitationSubset, ClaimSupportMean, ExcerptVerbatim
-from onus.types import Item, Observation, Unevaluable
+from onus.types import Item, Observation, OnusConfigError, Unevaluable
 
 
 def _obs(citations, **extra):
@@ -1655,6 +1669,26 @@ def test_claim_support_mean_rejects_a_negative_support():
         ClaimSupportMean()(item, _obs([{"id": "a", "support": -0.1}]))
 
 
+def test_citation_subset_rejects_a_bare_string_expectation():
+    """`doc_ids: policy-42` without brackets would otherwise iterate characters."""
+    item = Item(id="i", expect={"doc_ids": "policy-42"})
+    with pytest.raises(OnusConfigError, match="must be a list of ids"):
+        CitationSubset()(item, _obs([{"id": "policy-42"}]))
+
+
+def test_citations_must_be_a_list():
+    item = Item(id="i", expect={"doc_ids": ["a"]})
+    obs = Observation(item_id="i", data={"citations": "doc-1"})
+    with pytest.raises(Unevaluable, match="'citations' must be a list"):
+        CitationSubset()(item, obs)
+
+
+def test_each_citation_must_be_a_mapping():
+    item = Item(id="i", expect={"doc_ids": ["a"]})
+    with pytest.raises(Unevaluable, match=r"citations\[0\] must be a mapping"):
+        CitationSubset()(item, _obs(["just a string"]))
+
+
 def test_all_citation_graders_are_deterministic():
     assert CitationSubset.deterministic is True
     assert ExcerptVerbatim.deterministic is True
@@ -1687,12 +1721,27 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, ClassVar, Mapping, Sequence
 
+from onus.graders._shared import expected_ids
 from onus.registry import register_grader
 from onus.types import Item, Observation, Unevaluable, Verdict
 
 
 def _citations(obs: Observation, grader: str) -> Sequence[Mapping[str, Any]]:
-    return list(obs.require("citations", grader))
+    raw = obs.require("citations", grader)
+    # A str is iterable, so without this a trace recording `citations: "doc-1"`
+    # would iterate characters and grade five phantom citations.
+    if not isinstance(raw, (list, tuple)):
+        raise Unevaluable.malformed_trace(
+            f"item {obs.item_id!r}: 'citations' must be a list, "
+            f"got {type(raw).__name__} {raw!r}"
+        )
+    for i, entry in enumerate(raw):
+        if not isinstance(entry, Mapping):
+            raise Unevaluable.malformed_trace(
+                f"item {obs.item_id!r}: citations[{i}] must be a mapping, "
+                f"got {type(entry).__name__}"
+            )
+    return list(raw)
 
 
 @register_grader
@@ -1707,7 +1756,7 @@ class CitationSubset:
     deterministic: ClassVar[bool] = True
 
     def __call__(self, item: Item, obs: Observation) -> Verdict:
-        expected = {str(d) for d in item.expect.get(self.expect_key) or []}
+        expected = set(expected_ids(item, self.expect_key))
         if not expected:
             return Verdict(self.name, item.id, None, "item expects no supporting documents")
         citations = _citations(obs, self.name)
@@ -1832,7 +1881,7 @@ __all__ = ["citation", "retrieval", "routing"]
 - [ ] **Step 5: Run to verify it passes**
 
 Run: `uv run pytest tests/test_graders_citation.py -v`
-Expected: PASS, 20 tests
+Expected: PASS, 23 tests
 
 - [ ] **Step 6: Commit**
 
