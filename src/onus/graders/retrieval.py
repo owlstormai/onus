@@ -5,10 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import ClassVar
 
+from onus.graders._shared import expected_ids, observed_ids
 from onus.registry import register_grader
-from onus.types import Item, Observation, Verdict
-
-_EXPECT_KEY = "doc_ids"
+from onus.types import Item, Observation, OnusConfigError, Verdict
 
 
 @register_grader
@@ -17,20 +16,21 @@ class RecallAtK:
     """Fraction of the item's expected doc ids present in the top k retrieved."""
 
     k: int = 5
+    expect_key: str = "doc_ids"
 
     name: ClassVar[str] = "retrieval_recall_at_k"
     reads: ClassVar[tuple[str, ...]] = ("retrieved_ids",)
     deterministic: ClassVar[bool] = True
 
+    def __post_init__(self) -> None:
+        if self.k < 1:
+            raise OnusConfigError(f"{self.name}: k must be >= 1, got {self.k}")
+
     def __call__(self, item: Item, obs: Observation) -> Verdict:
-        # Deduplicated, order preserved. A golden set with an accidental duplicate
-        # would otherwise inflate the score: ["a", "a", "b"] against a retrieval of
-        # ["a"] counts the duplicate on both sides of the fraction and reports 2/3
-        # where distinct-document recall is 1/2.
-        expected = list(dict.fromkeys(str(d) for d in item.expect.get(_EXPECT_KEY) or []))
+        expected = expected_ids(item, self.expect_key)
         if not expected:
             return Verdict(self.name, item.id, None, "item expects no documents")
-        got = [str(d) for d in obs.require("retrieved_ids", self.name)][: self.k]
+        got = observed_ids(obs, self.name, "retrieved_ids")[: self.k]
         hits = [d for d in expected if d in got]
         missing = [d for d in expected if d not in got]
         score = len(hits) / len(expected)
@@ -47,16 +47,21 @@ class ReciprocalRank:
     """Reciprocal rank of the earliest expected doc id within the top k retrieved."""
 
     k: int = 5
+    expect_key: str = "doc_ids"
 
     name: ClassVar[str] = "retrieval_mrr"
     reads: ClassVar[tuple[str, ...]] = ("retrieved_ids",)
     deterministic: ClassVar[bool] = True
 
+    def __post_init__(self) -> None:
+        if self.k < 1:
+            raise OnusConfigError(f"{self.name}: k must be >= 1, got {self.k}")
+
     def __call__(self, item: Item, obs: Observation) -> Verdict:
-        expected = {str(d) for d in item.expect.get(_EXPECT_KEY) or []}
+        expected = set(expected_ids(item, self.expect_key))
         if not expected:
             return Verdict(self.name, item.id, None, "item expects no documents")
-        got = [str(d) for d in obs.require("retrieved_ids", self.name)][: self.k]
+        got = observed_ids(obs, self.name, "retrieved_ids")[: self.k]
         rank = next((i for i, d in enumerate(got, start=1) if d in expected), None)
         if rank is None:
             return Verdict(self.name, item.id, 0.0, f"no expected doc in top-{self.k}")

@@ -1,7 +1,7 @@
 import pytest
 
 from onus.graders.retrieval import RecallAtK, ReciprocalRank
-from onus.types import Item, Observation, Unevaluable
+from onus.types import Item, Observation, OnusConfigError, Unevaluable
 
 
 def _obs(ids):
@@ -104,6 +104,38 @@ def test_recall_coerces_ids_to_strings():
 def test_reciprocal_rank_coerces_ids_to_strings():
     item = Item(id="i", expect={"doc_ids": [7]})
     assert ReciprocalRank(k=5)(item, _obs(["7"])).score == 1.0
+
+
+def test_recall_rejects_a_bare_string_expectation():
+    """The bug this guard exists for: a perfect retrieval reported as 0/9."""
+    item = Item(id="i", expect={"doc_ids": "policy-42"})
+    with pytest.raises(OnusConfigError, match="must be a list of ids"):
+        RecallAtK(k=5)(item, _obs(["policy-42"]))
+
+
+def test_recall_rejects_a_bare_string_retrieval():
+    item = Item(id="i", expect={"doc_ids": ["a"]})
+    with pytest.raises(Unevaluable, match="must be a list of ids"):
+        RecallAtK(k=5)(item, _obs("a"))
+
+
+def test_reciprocal_rank_rejects_a_bare_string_expectation():
+    item = Item(id="i", expect={"doc_ids": "policy-42"})
+    with pytest.raises(OnusConfigError, match="must be a list of ids"):
+        ReciprocalRank(k=5)(item, _obs(["policy-42"]))
+
+
+def test_both_graders_reject_a_k_below_one():
+    for cls in (RecallAtK, ReciprocalRank):
+        with pytest.raises(OnusConfigError, match="k must be >= 1"):
+            cls(k=0)
+        with pytest.raises(OnusConfigError, match="k must be >= 1"):
+            cls(k=-1)
+
+
+def test_recall_honours_an_overridden_expect_key():
+    item = Item(id="i", expect={"expected_docs": ["a"]})
+    assert RecallAtK(k=5, expect_key="expected_docs")(item, _obs(["a"])).score == 1.0
 
 
 def test_graders_declare_themselves_deterministic():
