@@ -1,0 +1,139 @@
+"""Command line. Exit codes are part of the contract:
+
+    0  every gate passed
+    1  a gate failed — a quality regression
+    2  a configuration or evaluability error — the harness could not judge
+
+CI must be able to tell "your change made it worse" apart from "the harness is
+misconfigured", so those never share an exit code.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import onus.graders  # noqa: F401  - registers shipped graders and the tokenizer
+import onus.loaders  # noqa: F401  - registers shipped loaders
+from onus.config import Config, load_config
+from onus.files import ensure_dir, read_text
+from onus.grade import GradeReport, grade, load_trace
+from onus.registry import get_loader
+from onus.report import badge_payload, write_all
+from onus.types import Item, OnusConfigError, OnusError
+
+EXIT_OK, EXIT_GATE_FAILED, EXIT_BROKEN = 0, 1, 2
+
+
+def _load_items(config: Config) -> list[Item]:
+    loader = get_loader(config.loader)
+    try:
+        return list(loader(**config.loader_args))
+    except TypeError as exc:
+        # A typo'd key in `loader_args` — `pathh` for `path` — is a TypeError from
+        # the call itself, which `except OnusError` would not catch. Note this
+        # cannot mask a TypeError raised *inside* a loader, because both shipped
+        # loaders raise OnusConfigError for every malformed-input case.
+        raise OnusConfigError(
+            f"loader {config.loader!r} rejected loader_args "
+            f"{sorted(config.loader_args)}: {exc}"
+        ) from exc
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="onus", description="The burden of proof is on the answer.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add_common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--config", type=Path, default=Path("onus.yaml"))
+        p.add_argument("--trace", type=Path, default=Path("onus-trace.jsonl"))
+
+    g = sub.add_parser("grade", help="grade a trace against the golden set and enforce gates")
+    add_common(g)
+    g.add_argument("--out", type=Path, default=Path("onus-out"))
+    g.add_argument("--only", type=str, default=None, help="comma-separated item tags")
+    g.add_argument("--limit", type=int, default=None, help="max items (smoke runs)")
+    g.add_argument("--no-gates", action="store_true", help="report without enforcing; always exit 0")
+
+    e = sub.add_parser("explain", help="print one item's verdicts and the values behind them")
+    add_common(e)
+    e.add_argument("item_id")
+
+    b = sub.add_parser("badges", help="rewrite badges from an existing results.json")
+    b.add_argument("--config", type=Path, default=Path("onus.yaml"))
+    b.add_argument("--results", type=Path, default=Path("onus-out/results.json"))
+    b.add_argument("--out", type=Path, default=Path("onus-out"))
+
+    return parser
+
+
+def _run_grade(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    items = _load_items(config)
+    observations = load_trace(args.trace)
+    only = tuple(args.only.split(",")) if args.only else None
+    report: GradeReport = grade(config, items, observations, only=only, limit=args.limit)
+    write_all(report, config, args.out)
+    print((Path(args.out) / "summary.md").read_text())
+    if args.no_gates:
+        return EXIT_OK
+    return EXIT_GATE_FAILED if report.gate_failures else EXIT_OK
+
+
+def _run_explain(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    items = {i.id: i for i in _load_items(config)}
+    if args.item_id not in items:
+        print(f"onus: no item {args.item_id!r} in the golden set", file=sys.stderr)
+        return EXIT_BROKEN
+    observations = load_trace(args.trace)
+    obs = observations.get(args.item_id)
+    if obs is None:
+        print(f"onus: no trace line for item {args.item_id!r}", file=sys.stderr)
+        return EXIT_BROKEN
+    item = items[args.item_id]
+    print(f"item {item.id}  tags={list(item.tags)}")
+    print(f"  expect: {json.dumps(dict(item.expect), sort_keys=True)}")
+    for label, grader in config.graders.items():
+        verdict = grader(item, obs)
+        score = "skip" if verdict.score is None else f"{verdict.score:.3f}"
+        print(f"  {label:<24} {verdict.status:<5} {score:>6}  {verdict.detail}")
+    return EXIT_OK
+
+
+def _run_badges(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    raw = read_text(args.results, "results.json")
+    try:
+        results = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise OnusConfigError(f"{args.results}: not valid JSON: {exc}") from exc
+    badge_dir = ensure_dir(Path(args.out) / "badges", "badge directory")
+    for gate in config.gates:
+        payload = badge_payload(
+            gate.metric,
+            float(results["metrics"][gate.metric]),
+            gate.floor,
+            zero_tolerance=gate.zero_tolerance,
+        )
+        (badge_dir / f"{gate.metric}.json").write_text(json.dumps(payload) + "\n")
+    print(f"onus: wrote {len(config.gates)} badges to {badge_dir}")
+    return EXIT_OK
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    handlers = {"grade": _run_grade, "explain": _run_explain, "badges": _run_badges}
+    try:
+        return handlers[args.command](args)
+    except OnusError as exc:
+        # One base covers configuration errors, unevaluable items, and empty
+        # metrics. A tuple here would go stale the first time a fourth is added.
+        print(f"onus: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return EXIT_BROKEN
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

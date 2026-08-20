@@ -1,0 +1,19 @@
+loader: yaml
+loader_args:
+  path: tests/fixtures/items.yaml
+
+graders:
+  - name: doc_recall
+    grader: retrieval_recall_at_k
+    k: 5
+  - name: route_match
+    grader: expect_route
+
+metrics:
+  recall_at_5:       {from: doc_recall,  aggregate: mean}
+  route_accuracy:    {from: route_match, aggregate: rate}
+  abstention_recall: {from: route_match, aggregate: recall, positive: abstained}
+
+gates:
+  recall_at_5:       {floor: 0.85}
+  abstention_recall: {floor: 1.00}

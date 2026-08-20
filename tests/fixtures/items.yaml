@@ -1,0 +1,10 @@
+items:
+  - id: G-001
+    tags: [retrieval]
+    expect:
+      doc_ids: [enc-policy]
+      route: auto_answered
+  - id: G-002
+    tags: [abstention]
+    expect:
+      route: abstained
