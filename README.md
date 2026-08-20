@@ -26,13 +26,20 @@ returned nothing would score zero leaks and pass vacuously, so every such gate m
 name a companion metric proving the check was live. Miss it and the configuration
 does not load.
 
-**Only a deterministic grader may hold a blocking gate. Onus makes zero model
-calls.** A build must fail for a reason you can read: `expected 712859.17±0.01,
-found [712841.02]` is a bug report, while "the judge scored 0.71" is a shrug — and
-a gate that passes Tuesday and fails Wednesday on the same diff stops being
-believed. Using a model to grade a model's faithfulness also lets one hallucination
-bless another. You may register your own model-backed grader; Onus will report it
-and refuse to gate on it.
+**Only a grader that declares itself deterministic may hold a blocking gate.**
+A build must fail for a reason you can read: `expected 712859.17±0.01, found
+[712841.02]` is a bug report, while "the judge scored 0.71" is a shrug — and a gate
+that passes Tuesday and fails Wednesday on the same diff stops being believed. Using
+a model to grade a model's faithfulness also lets one hallucination bless another.
+
+Two things are true and worth separating. **Nothing Onus ships makes a network call
+or a model call** — there is no HTTP client in the dependency tree, and no
+model-backed grader among the eleven. But for a grader *you* register, the
+`deterministic` flag is **trusted, not verified**: a grader can declare
+`deterministic = True` and return a different answer each run, and Onus will gate on
+it. The check catches an honest declaration of non-determinism, which is what it is
+for. Verifying the declaration — by running each gated grader twice on the same
+input and comparing — is under "Not built yet".
 
 **An empty denominator is an error, never a score.** Onus separates *not
 applicable* — the item declares no expectation, so it is skipped legitimately —
@@ -125,6 +132,11 @@ gates:
 
 `pii` and `canary_found` above are labels the trace's `labels` object must carry
 per item — see "The trace schema" below.
+
+Paths in `loader_args` resolve against the **working directory**, not the config
+file, so run `onus` from the directory the paths are written relative to, or make
+them absolute. A path that cannot be read fails with
+`OnusConfigError: … cannot read golden set` and exit code 2.
 
 Then grade it:
 
@@ -234,6 +246,12 @@ failing pull requests should not ship without a pull request check of its own.
   but nothing reads it back — Onus's gates are absolute floors, not "did this get
   worse than last time." Automatic regression comparison against history is the
   top intended addition.
+- **Verifying that a gated grader is actually deterministic.** The flag is
+  currently trusted. Running each gated grader twice on the same input and comparing
+  verdicts would make the second rule observed rather than declared: an honest grader
+  pays a doubled call on a pure function, a mislabelled one gets caught.
+- **Resolving `loader_args` paths relative to the config file** rather than the
+  working directory, which is what most readers expect.
 - The GitHub Action above is a snippet to paste in, not a published, versioned
   Action of its own.
 
