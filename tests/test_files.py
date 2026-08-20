@@ -1,6 +1,6 @@
 import pytest
 
-from onus.files import read_text, read_yaml
+from onus.files import ensure_dir, read_text, read_yaml
 from onus.types import OnusConfigError
 
 
@@ -31,3 +31,20 @@ def test_read_yaml_malformed_is_a_config_error(tmp_path):
     path.write_text("k: [unclosed\n")
     with pytest.raises(OnusConfigError, match="invalid YAML in thing"):
         read_yaml(path, "thing")
+
+
+def test_ensure_dir_creates_nested_directories(tmp_path):
+    created = ensure_dir(tmp_path / "a" / "b", "out dir")
+    assert created.is_dir()
+
+
+def test_ensure_dir_is_idempotent(tmp_path):
+    ensure_dir(tmp_path / "a", "out dir")
+    assert ensure_dir(tmp_path / "a", "out dir").is_dir()
+
+
+def test_ensure_dir_on_an_existing_file_is_a_config_error(tmp_path):
+    clash = tmp_path / "a"
+    clash.write_text("i am a file")
+    with pytest.raises(OnusConfigError, match="cannot create out dir"):
+        ensure_dir(clash, "out dir")

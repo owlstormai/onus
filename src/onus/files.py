@@ -31,3 +31,13 @@ def read_yaml(path: str | Path, what: str) -> Any:
         return yaml.safe_load(text)
     except yaml.YAMLError as exc:
         raise OnusConfigError(f"{path}: invalid YAML in {what}: {exc}") from exc
+
+
+def ensure_dir(path: str | Path, what: str) -> Path:
+    """Create a directory if needed, or raise OnusConfigError. Returns the path."""
+    path = Path(path)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise OnusConfigError(f"{path}: cannot create {what}: {exc}") from exc
+    return path
