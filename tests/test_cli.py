@@ -144,3 +144,40 @@ def test_badges_subcommand_rewrites_badges_from_results(tmp_path):
     ])
     assert code == 0
     assert (tmp_path / "badges" / "recall_at_5.json").exists()
+
+
+def test_run_drives_the_system_then_grades_it(tmp_path):
+    trace = tmp_path / "onus-trace.jsonl"
+    code = main([
+        "run",
+        "--config", str(FIXTURES / "onus.yaml"),
+        "--answer-fn", "tests.fixtures.fake_system:answer",
+        "--trace", str(trace),
+        "--out", str(tmp_path),
+    ])
+    assert code == 0
+    assert trace.exists()
+    assert json.loads((tmp_path / "results.json").read_text())["metrics"]["recall_at_5"] == 1.0
+
+
+def test_run_rejects_a_malformed_answer_fn_path(tmp_path):
+    code = main([
+        "run",
+        "--config", str(FIXTURES / "onus.yaml"),
+        "--answer-fn", "no_colon_here",
+        "--trace", str(tmp_path / "t.jsonl"),
+        "--out", str(tmp_path),
+    ])
+    assert code == 2
+
+
+def test_run_rejects_an_unimportable_answer_fn(tmp_path, capsys):
+    code = main([
+        "run",
+        "--config", str(FIXTURES / "onus.yaml"),
+        "--answer-fn", "tests.fixtures.fake_system:nope",
+        "--trace", str(tmp_path / "t.jsonl"),
+        "--out", str(tmp_path),
+    ])
+    assert code == 2
+    assert "nope" in capsys.readouterr().err

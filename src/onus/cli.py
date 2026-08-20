@@ -11,6 +11,7 @@ misconfigured", so those never share an exit code.
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import sys
 from pathlib import Path
@@ -18,6 +19,7 @@ from pathlib import Path
 import onus.graders  # noqa: F401  - registers shipped graders and the tokenizer
 import onus.loaders  # noqa: F401  - registers shipped loaders
 from onus.config import Config, load_config
+from onus.drive import AnswerFn, drive
 from onus.files import ensure_dir, read_text
 from onus.grade import GradeReport, grade, load_trace
 from onus.registry import get_loader
@@ -42,6 +44,23 @@ def _load_items(config: Config) -> list[Item]:
         ) from exc
 
 
+def _resolve_answer_fn(path: str) -> AnswerFn:
+    """Import a `module:callable` path, the shape gunicorn and pytest plugins use."""
+    if ":" not in path:
+        raise OnusConfigError(
+            f"--answer-fn {path!r} must be 'module:callable', e.g. 'medsec.evals:answer'"
+        )
+    module_name, _, attr = path.partition(":")
+    try:
+        module = importlib.import_module(module_name)
+    except ImportError as exc:
+        raise OnusConfigError(f"--answer-fn {path!r}: cannot import {module_name!r}: {exc}") from exc
+    fn = getattr(module, attr, None)
+    if not callable(fn):
+        raise OnusConfigError(f"--answer-fn {path!r}: {module_name!r} has no callable {attr!r}")
+    return fn
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="onus", description="The burden of proof is on the answer.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -56,6 +75,14 @@ def _build_parser() -> argparse.ArgumentParser:
     g.add_argument("--only", type=str, default=None, help="comma-separated item tags")
     g.add_argument("--limit", type=int, default=None, help="max items (smoke runs)")
     g.add_argument("--no-gates", action="store_true", help="report without enforcing; always exit 0")
+
+    r = sub.add_parser("run", help="drive the system to produce a trace, then grade it")
+    add_common(r)
+    r.add_argument("--answer-fn", required=True, help="module:callable taking an Item")
+    r.add_argument("--out", type=Path, default=Path("onus-out"))
+    r.add_argument("--only", type=str, default=None, help="comma-separated item tags")
+    r.add_argument("--limit", type=int, default=None, help="max items (smoke runs)")
+    r.add_argument("--no-gates", action="store_true", help="report without enforcing; always exit 0")
 
     e = sub.add_parser("explain", help="print one item's verdicts and the values behind them")
     add_common(e)
@@ -80,6 +107,20 @@ def _run_grade(args: argparse.Namespace) -> int:
     if args.no_gates:
         return EXIT_OK
     return EXIT_GATE_FAILED if report.gate_failures else EXIT_OK
+
+
+def _run_run(args: argparse.Namespace) -> int:
+    """Drive, then grade. The only command that imports the system under test."""
+    config = load_config(args.config)
+    answer_fn = _resolve_answer_fn(args.answer_fn)
+    items = _load_items(config)
+    only = tuple(args.only.split(",")) if args.only else None
+    selected = [i for i in items if not only or set(i.tags) & set(only)]
+    if args.limit is not None:
+        selected = selected[: args.limit]
+    written = drive(selected, answer_fn, args.trace)
+    print(f"onus: wrote {written} trace lines to {args.trace}")
+    return _run_grade(args)
 
 
 def _run_explain(args: argparse.Namespace) -> int:
@@ -125,7 +166,12 @@ def _run_badges(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
-    handlers = {"grade": _run_grade, "explain": _run_explain, "badges": _run_badges}
+    handlers = {
+        "grade": _run_grade,
+        "run": _run_run,
+        "explain": _run_explain,
+        "badges": _run_badges,
+    }
     try:
         return handlers[args.command](args)
     except OnusError as exc:
