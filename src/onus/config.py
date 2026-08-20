@@ -178,6 +178,15 @@ def _parse_gates(raw: Any, metrics: Mapping[str, MetricSpec]) -> tuple[GateSpec,
                 raise OnusConfigError(
                     f"gate {name!r}: floor {floor!r} is not a number"
                 ) from exc
+            if not math.isfinite(floor):
+                # YAML 1.1 parses `.nan`/`.inf` as real floats, not a ValueError, so
+                # the float() guard above never catches this. `value < nan` is `False`
+                # for every value, so a NaN floor could never fail regardless of how
+                # far the metric collapsed -- the same vacuous-pass shape already
+                # guarded against for `drop`. Caught by testing this directly.
+                raise OnusConfigError(
+                    f"gate {name!r}: floor {floor!r} is not a finite number"
+                )
         if drop is not None:
             try:
                 drop = float(drop)

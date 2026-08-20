@@ -166,6 +166,24 @@ def test_a_non_numeric_floor_is_rejected(tmp_path):
         load_config(_write(tmp_path, text))
 
 
+def test_a_nan_floor_is_rejected(tmp_path):
+    """YAML 1.1 parses `.nan` as a real float, so float() alone never raises here.
+
+    A NaN floor would make `value < floor` False for every value -- the gate
+    could never fail no matter how far the metric collapsed. Same shape as the
+    NaN `drop` gap above, fixed the same way.
+    """
+    text = BASE.replace("{floor: 0.85}", "{floor: .nan}")
+    with pytest.raises(OnusConfigError, match="not a finite number"):
+        load_config(_write(tmp_path, text))
+
+
+def test_an_infinite_floor_is_rejected(tmp_path):
+    text = BASE.replace("{floor: 0.85}", "{floor: .inf}")
+    with pytest.raises(OnusConfigError, match="not a finite number"):
+        load_config(_write(tmp_path, text))
+
+
 def test_a_positive_control_on_a_floor_gate_is_rejected(tmp_path):
     """Silently ignoring it would leave the author believing they had a control."""
     text = BASE.replace(
