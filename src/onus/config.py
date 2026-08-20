@@ -56,6 +56,25 @@ class Config:
     metrics: tuple[MetricSpec, ...]
     gates: tuple[GateSpec, ...]
 
+    @property
+    def gated_grader_labels(self) -> frozenset[str]:
+        """Grader labels backing at least one gate, directly or as a positive control.
+
+        A report has to tell a real gate failure apart from a partial score on a
+        metric nobody gates (Fix 3): `claim_support_mean` reading 0.9 is fine to
+        report, but misleading to show as "failing" when nothing in onus.yaml
+        ever fails a build over it. A zero-tolerance gate's positive control is
+        included because a failure there sinks the gate just as surely as the
+        counted metric itself.
+        """
+        gated_metrics = {g.metric for g in self.gates} | {
+            g.positive_control for g in self.gates if g.positive_control
+        }
+        by_name = {m.name: m for m in self.metrics}
+        return frozenset(
+            by_name[name].source for name in gated_metrics if name in by_name
+        )
+
 
 def _require_mapping(raw: Any, where: str) -> Mapping[str, Any]:
     if not isinstance(raw, Mapping):

@@ -42,6 +42,45 @@ def test_loads_a_valid_config(tmp_path):
     assert cfg.gates[0].floor == 0.85
 
 
+def test_gated_grader_labels_names_only_graders_backing_a_gate(tmp_path):
+    """`recall_at_5` is gated and reads from `doc_recall`; `abstention_recall`
+
+    reads from `route_match` but has no gate. The report needs exactly this
+    distinction to prioritise gate-relevant failing rows over merely-reported
+    ones (Fix 3).
+    """
+    cfg = load_config(_write(tmp_path, BASE))
+    assert cfg.gated_grader_labels == {"doc_recall"}
+
+
+def test_gated_grader_labels_includes_a_zero_tolerance_positive_control(tmp_path):
+    text = """
+loader: yaml
+loader_args:
+  path: data/golden/items.yaml
+
+graders:
+  - name: leaks
+    grader: zero_tolerance_count
+    label: foreign_leaks
+  - name: control
+    grader: zero_tolerance_count
+    label: canary_ok
+    expect_zero: false
+
+metrics:
+  isolation_leaks: {from: leaks, aggregate: sum}
+  canary_control_rate: {from: control, aggregate: rate}
+
+gates:
+  isolation_leaks:
+    zero_tolerance: true
+    positive_control: canary_control_rate
+"""
+    cfg = load_config(_write(tmp_path, text))
+    assert cfg.gated_grader_labels == {"leaks", "control"}
+
+
 def test_gate_on_unknown_metric_is_rejected(tmp_path):
     text = BASE + "  mrr: {floor: 0.7}\n"
     with pytest.raises(OnusConfigError, match="gate 'mrr' names no configured metric"):

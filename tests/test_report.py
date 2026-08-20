@@ -23,6 +23,24 @@ def _config():
     )
 
 
+def _config_with_ungated_metric():
+    """A gated grader ('doc_recall') alongside an ungated, reported-only one
+
+    ('claim_support') — the shape Fix 3 needs to tell a real gate failure apart
+    from a partial score nobody gates.
+    """
+    return Config(
+        loader="yaml",
+        loader_args={},
+        graders={},
+        metrics=(
+            MetricSpec("recall_at_5", "doc_recall", "mean"),
+            MetricSpec("claim_support_mean", "claim_support", "mean"),
+        ),
+        gates=(GateSpec("recall_at_5", floor=0.85),),
+    )
+
+
 def _report(metrics=None, failures=(), verdicts=()):
     return GradeReport(
         metrics=metrics or {"recall_at_5": 0.5},
@@ -133,6 +151,145 @@ def test_history_appends_rather_than_overwrites(tmp_path):
     assert json.loads(lines[1])["metrics"]["recall_at_5"] == 0.5
 
 
+# --- Fix 3: a crashed item floods the failing-items table with one row per --
+# --- grader, and an ungated partial score reads as a real failure -----------
+
+
+def test_summary_collapses_a_crashed_items_repeated_grader_rows_into_one(tmp_path):
+    """One crashed item graded by three graders currently produces three
+
+    identical 'system error' rows in the table. It must produce exactly one.
+    """
+    detail = "system error: TimeoutError: upstream retriever did not respond in 30s"
+    verdicts = [
+        Verdict("doc_recall", "G-004", 0.0, detail),
+        Verdict("route_match", "G-004", 0.0, detail),
+        Verdict("claim_support", "G-004", 0.0, detail),
+    ]
+    report = GradeReport(
+        metrics={"recall_at_5": 0.5},
+        gate_failures=("recall_at_5: 0.500 below floor 0.850",),
+        verdicts=tuple(verdicts),
+        counts={},
+        n_items=1,
+        errors=("G-004",),
+    )
+    write_all(report, _config(), tmp_path)
+    text = (tmp_path / "summary.md").read_text()
+    table_rows = [line for line in text.splitlines() if line.startswith("| — | G-004")]
+    assert len(table_rows) == 1
+    assert "no grader ran" in text
+    assert "TimeoutError" in text
+
+
+def test_summary_prefers_gated_failures_over_ungated_ones_when_truncating(tmp_path):
+    gated = [
+        Verdict("doc_recall", f"G-{n:03d}", 0.0, "missed", label="doc_recall")
+        for n in range(MAX_SUMMARY_FAILURES)
+    ]
+    # Ungated appears first in verdict order, but must still be the one dropped
+    # once the table is full — it explains nothing a gate cares about.
+    ungated = [Verdict("claim_support", "G-999", 0.9, "mean support 0.9000", label="claim_support")]
+    report = GradeReport(
+        metrics={"recall_at_5": 0.0, "claim_support_mean": 0.9},
+        gate_failures=("recall_at_5: 0.000 below floor 0.850",),
+        verdicts=tuple(ungated + gated),
+        counts={},
+        n_items=MAX_SUMMARY_FAILURES + 1,
+    )
+    write_all(report, _config_with_ungated_metric(), tmp_path)
+    text = (tmp_path / "summary.md").read_text()
+    assert "G-999" not in text
+    assert "G-000" in text
+
+
+def test_summary_marks_an_ungated_partial_score_instead_of_calling_it_failing(tmp_path):
+    """0.9 mean support on a metric with no gate is not a real failure; the
+
+    table must say so rather than presenting it next to genuine gate failures.
+    """
+    verdicts = [Verdict("claim_support", "G-001", 0.9, "mean support 0.9000", label="claim_support")]
+    report = GradeReport(
+        metrics={"recall_at_5": 1.0, "claim_support_mean": 0.9},
+        gate_failures=(),
+        verdicts=tuple(verdicts),
+        counts={},
+        n_items=1,
+    )
+    write_all(report, _config_with_ungated_metric(), tmp_path)
+    text = (tmp_path / "summary.md").read_text()
+    assert "G-001" in text
+    assert "ungated" in text.lower()
+
+
+# --- Fix 4: "all green" must not contradict undefined metrics or errors -----
+
+
+def test_summary_says_all_green_only_when_truly_clean(tmp_path):
+    report = GradeReport(
+        metrics={"recall_at_5": 1.0},
+        gate_failures=(),
+        verdicts=(),
+        counts={},
+        n_items=1,
+    )
+    write_all(report, _config(), tmp_path)
+    text = (tmp_path / "summary.md").read_text()
+    assert "all green" in text
+    assert "with reservations" not in text
+
+
+def test_summary_flags_reservations_when_gates_pass_but_errors_occurred(tmp_path):
+    report = GradeReport(
+        metrics={"recall_at_5": 1.0},
+        gate_failures=(),
+        verdicts=(),
+        counts={},
+        n_items=1,
+        errors=("G-004",),
+    )
+    write_all(report, _config(), tmp_path)
+    text = (tmp_path / "summary.md").read_text()
+    assert "all gates passed, with reservations" in text
+    assert "**Gates:** all green" not in text
+
+
+def test_summary_flags_reservations_when_gates_pass_but_a_metric_is_undefined(tmp_path):
+    report = GradeReport(
+        metrics={"recall_at_5": 1.0, "abstention_recall": None},
+        gate_failures=(),
+        verdicts=(),
+        counts={},
+        n_items=1,
+        undefined={"abstention_recall": "no verdict expected 'abstained'"},
+    )
+    config = Config(
+        loader="yaml",
+        loader_args={},
+        graders={},
+        metrics=(
+            MetricSpec("recall_at_5", "doc_recall", "mean"),
+            MetricSpec("abstention_recall", "route_match", "recall", positive="abstained"),
+        ),
+        gates=(GateSpec("recall_at_5", floor=0.85),),
+    )
+    write_all(report, config, tmp_path)
+    text = (tmp_path / "summary.md").read_text()
+    assert "all gates passed, with reservations" in text
+
+
+# --- Fix 7: a multi-line detail must not split the markdown table -----------
+
+
+def test_summary_collapses_whitespace_in_a_detail_cell(tmp_path):
+    detail = "Traceback (most recent call last):\n  File \"x.py\", line 1\nValueError: boom"
+    verdicts = [Verdict("doc_recall", "G-001", 0.0, detail)]
+    write_all(_report(verdicts=verdicts), _config(), tmp_path)
+    text = (tmp_path / "summary.md").read_text()
+    assert "\n  File" not in text
+    assert 'Traceback (most recent call last): File "x.py", line 1 ValueError: boom' in text
+
+
 # --- Fix 4: extracted per-gate badge payload, shared with the CLI -----------
 
 
@@ -146,6 +303,43 @@ def test_gate_badge_payload_handles_an_undefined_metric():
 def test_gate_badge_payload_matches_badge_payload_for_a_defined_metric():
     gate = GateSpec("recall_at_5", floor=0.85)
     assert gate_badge_payload(gate, 0.9) == badge_payload("recall_at_5", 0.9, 0.85)
+
+
+# --- Fix 1: verdicts show the config label, not just the grader class name --
+
+
+def test_summary_and_results_distinguish_two_graders_of_the_same_class(tmp_path):
+    """Two `zero_tolerance_count` graders under different labels must produce
+
+    distinguishable rows in both summary.md and results.json — not two rows
+    that both read 'zero_tolerance_count'.
+    """
+    verdicts = [
+        Verdict("zero_tolerance_count", "G-001", 0.0, "pii=2 (wanted 0)", label="pii_leaks"),
+        Verdict("zero_tolerance_count", "G-002", 0.0, "canary=0 (wanted non-zero)", label="canary"),
+    ]
+    write_all(_report(verdicts=verdicts), _config(), tmp_path)
+
+    summary = (tmp_path / "summary.md").read_text()
+    assert "pii_leaks" in summary
+    assert "canary" in summary
+
+    results = json.loads((tmp_path / "results.json").read_text())
+    shown = {v["grader"] for v in results["verdicts"]}
+    assert shown == {"pii_leaks", "canary"}
+
+
+def test_results_json_falls_back_to_the_grader_name_when_no_label_is_set(tmp_path):
+    """A verdict built without going through grade() (no config label) must
+
+    still render with something readable, not a blank cell.
+    """
+    verdicts = [Verdict("doc_recall", "G-001", 0.0, "missed")]
+    from onus.report import write_results
+
+    write_results(_report(verdicts=verdicts), tmp_path)
+    results = json.loads((tmp_path / "results.json").read_text())
+    assert results["verdicts"][0]["grader"] == "doc_recall"
 
 
 # --- Fix 9: no encoding="utf-8" anywhere --------------------------------------

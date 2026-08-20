@@ -92,6 +92,16 @@ class Verdict:
     `score` is the single source of truth: None means the grader did not apply to
     this item, otherwise a float in [0.0, 1.0]. `status` is derived so the two can
     never disagree.
+
+    `grader` is the class's registered name (e.g. 'zero_tolerance_count'), fixed
+    per grader implementation. `label` is the onus.yaml config label the grader
+    was instantiated under (e.g. 'pii_leaks'), set by `grade()` and left `None`
+    for a verdict built by hand. The two differ whenever a config uses the same
+    grader class more than once under different labels — two
+    `zero_tolerance_count` gates, or two `retrieval_recall_at_k` at different k —
+    which is exactly the case a report must tell apart. Do not confuse `label`
+    with `labels` below, the predicted/expected classification precision/recall
+    read.
     """
 
     grader: str
@@ -100,6 +110,7 @@ class Verdict:
     detail: str
     labels: Mapping[str, str] = field(default_factory=dict)
     value: float | None = None
+    label: str | None = None
 
     def __post_init__(self) -> None:
         if self.score is not None and not 0.0 <= self.score <= 1.0:

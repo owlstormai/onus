@@ -18,6 +18,18 @@ MAX_SUMMARY_FAILURES = 25
 _ORANGE_BAND = 0.05
 
 
+def _display_grader(verdict) -> str:
+    """The config label a verdict's row should be identified by.
+
+    Two graders of the same class configured under different labels — two
+    `zero_tolerance_count` gates, or two `retrieval_recall_at_k` at different k —
+    would otherwise both show `verdict.grader` (the class name) and be
+    indistinguishable in a report. Falls back to the class name for a verdict
+    built without going through `grade()`, which never got a label attached.
+    """
+    return verdict.label or verdict.grader
+
+
 def badge_payload(
     name: str, value: float, threshold: float | None, zero_tolerance: bool = False
 ) -> dict:
@@ -76,7 +88,7 @@ def write_results(report: GradeReport, out_dir: Path) -> Path:
                 "system_errors": list(report.errors),
                 "verdicts": [
                     {
-                        "grader": v.grader,
+                        "grader": _display_grader(v),
                         "item_id": v.item_id,
                         "status": v.status,
                         "score": v.score,
@@ -93,6 +105,53 @@ def write_results(report: GradeReport, out_dir: Path) -> Path:
         encoding="utf-8",
     )
     return path
+
+
+def _detail_cell(detail: str) -> str:
+    """Flatten a verdict detail so it always renders as exactly one table row.
+
+    A trace's `error` can hold a multi-line traceback. An unescaped `|` splits
+    the row into extra bogus columns; an unescaped newline splits it into extra
+    bogus rows entirely — collapsing all whitespace to single spaces fixes both.
+    """
+    return " ".join(detail.split()).replace("|", "\\|")
+
+
+def _failing_rows(report: GradeReport, config: Config) -> list[tuple[str, str, str]]:
+    """One (grader, item, detail) row per crashed item or real quality failure.
+
+    A crashed item is collapsed to a single row — grade() records the same
+    "system error" verdict once per configured grader, and a red run with a few
+    crashed items and a dozen graders otherwise floods the table with rows that
+    all say the same thing. A verdict on a metric nobody gates is marked as such
+    rather than presented as an indistinguishable failure: `claim_support_mean`
+    reading 0.9 is fine to report, not a reason the build is red.
+
+    Gated rows (crashed items and real gate-relevant failures) are returned
+    ahead of ungated ones, so truncating the table for length drops the rows
+    that explain the least first.
+    """
+    gated_labels = config.gated_grader_labels
+    errored_items = set(report.errors)
+    seen_errored: set[str] = set()
+    gated_rows: list[tuple[str, str, str]] = []
+    ungated_rows: list[tuple[str, str, str]] = []
+    for v in report.verdicts:
+        if v.item_id in errored_items:
+            if v.item_id in seen_errored:
+                continue
+            seen_errored.add(v.item_id)
+            detail = v.detail if "(no grader ran)" in v.detail else f"{v.detail} (no grader ran)"
+            gated_rows.append(("—", v.item_id, detail))
+            continue
+        if v.status != "fail":
+            continue
+        display = _display_grader(v)
+        if display in gated_labels:
+            gated_rows.append((display, v.item_id, v.detail))
+        else:
+            ungated_rows.append((display, v.item_id, f"{v.detail} (ungated — reported only)"))
+    return gated_rows + ungated_rows
 
 
 def write_summary(report: GradeReport, config: Config, out_dir: Path) -> Path:
@@ -113,7 +172,17 @@ def write_summary(report: GradeReport, config: Config, out_dir: Path) -> Path:
         shown = "undefined" if value is None else f"{value:.3f}"
         lines.append(f"| {spec.name} | {shown} | {gate_text} |")
 
-    lines += ["", "**Gates:** " + ("all green" if report.passed else "FAILED"), ""]
+    # "All green" must not sit next to a caveat. A run with undefined metrics or
+    # system errors did not fail any gate, but it did not run clean either — a
+    # reader who only reads the headline must not come away believing it did.
+    has_reservations = bool(report.undefined) or bool(report.errors)
+    if not report.passed:
+        gate_line = "FAILED"
+    elif has_reservations:
+        gate_line = "all gates passed, with reservations"
+    else:
+        gate_line = "all green"
+    lines += ["", "**Gates:** " + gate_line, ""]
     if report.gate_failures:
         lines += [f"- {f}" for f in report.gate_failures] + [""]
     if report.undefined:
@@ -124,13 +193,11 @@ def write_summary(report: GradeReport, config: Config, out_dir: Path) -> Path:
         lines += [f"**System errors on {len(report.errors)} item(s):** "
                   + ", ".join(report.errors[:10]), ""]
 
-    failing = [v for v in report.verdicts if v.status == "fail"]
+    failing = _failing_rows(report, config)
     if failing:
         shown = failing[:MAX_SUMMARY_FAILURES]
         lines += [f"## Failing items ({len(failing)})", "", "| Grader | Item | Detail |", "|---|---|---|"]
-        lines += [
-            f"| {v.grader} | {v.item_id} | {v.detail.replace('|', chr(92) + '|')} |" for v in shown
-        ]
+        lines += [f"| {grader} | {item_id} | {_detail_cell(detail)} |" for grader, item_id, detail in shown]
         if len(failing) > len(shown):
             lines.append(f"| … | _{len(failing) - len(shown)} more in results.json_ | |")
         lines.append("")

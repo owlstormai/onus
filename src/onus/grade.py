@@ -7,6 +7,7 @@ language can produce a trace.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -141,6 +142,11 @@ def grade(
                             f"{type(exc).__name__}: {exc}"
                         ),
                     ) from exc
+            # A config may instantiate the same grader class twice under different
+            # labels (two `zero_tolerance_count`, two `retrieval_recall_at_k` at
+            # different k). Verdict.grader only ever holds the class name, so the
+            # config label is attached here — the one place that knows both.
+            verdict = dataclasses.replace(verdict, label=label)
             verdicts.append(verdict)
             by_label[label].append(verdict)
 

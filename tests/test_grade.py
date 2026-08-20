@@ -327,3 +327,38 @@ def test_grade_raises_config_error_on_a_zero_limit(tmp_path):
     obs = _obs_map(tmp_path, ['{"item_id": "a", "retrieved_ids": ["x"]}\n'])
     with pytest.raises(OnusConfigError, match="limit"):
         grade(_config(), items, obs, limit=0)
+
+
+# --- Fix 1: verdicts carry the config label, not just the grader class name -
+
+
+def test_grade_attaches_the_config_label_to_each_verdict(tmp_path):
+    """Two graders of the same class, under different labels, must stay tellable
+
+    apart. Before this fix, Verdict.grader held only the class name
+    ('zero_tolerance_count'), so two differently-configured instances of the
+    same grader class produced indistinguishable verdicts.
+    """
+    from onus.graders.counts import ZeroToleranceCount
+
+    config = Config(
+        loader="yaml",
+        loader_args={},
+        graders={
+            "pii_leaks": ZeroToleranceCount(label="pii"),
+            "canary": ZeroToleranceCount(label="canary_ok", expect_zero=False),
+        },
+        metrics=(
+            MetricSpec("pii_leak_count", "pii_leaks", "sum"),
+            MetricSpec("canary_rate", "canary", "rate"),
+        ),
+        gates=(),
+    )
+    items = [Item(id="a", expect={})]
+    obs = _obs_map(tmp_path, ['{"item_id": "a", "labels": {"pii": 0, "canary_ok": true}}\n'])
+    report = grade(config, items, obs)
+
+    by_label = {v.label: v for v in report.verdicts}
+    assert set(by_label) == {"pii_leaks", "canary"}
+    # Both verdicts share the same grader class name; only .label tells them apart.
+    assert all(v.grader == "zero_tolerance_count" for v in report.verdicts)
