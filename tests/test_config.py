@@ -251,3 +251,50 @@ def test_precision_metric_without_positive_is_rejected(tmp_path):
     text = BASE.replace(", positive: abstained", "")
     with pytest.raises(OnusConfigError, match="requires a 'positive'"):
         load_config(_write(tmp_path, text))
+
+
+# --- Fix 6: a typo in the `gates:` block yields a permanently green build ----
+
+
+def test_unknown_top_level_key_is_rejected(tmp_path):
+    """`gate:` (singular) is a typo for `gates:` -- without this check there is no
+    `gates` key at all, nothing can fail, and the build is permanently green."""
+    text = BASE.replace("gates:\n  recall_at_5: {floor: 0.85}\n", "gate:\n  recall_at_5: {floor: 0.85}\n")
+    with pytest.raises(OnusConfigError, match="gate"):
+        load_config(_write(tmp_path, text))
+
+
+def test_unknown_key_in_metric_body_is_rejected(tmp_path):
+    """`floor:` belongs in a gate body, not a metric body; landing here it was
+    silently ignored instead of rejected."""
+    text = BASE.replace(
+        "recall_at_5: {from: doc_recall, aggregate: mean}",
+        "recall_at_5: {from: doc_recall, aggregate: mean, floor: 0.9}",
+    )
+    with pytest.raises(OnusConfigError, match="floor"):
+        load_config(_write(tmp_path, text))
+
+
+def test_unknown_key_in_gate_body_is_rejected(tmp_path):
+    text = BASE.replace(
+        "recall_at_5: {floor: 0.85}",
+        "recall_at_5: {floor: 0.85, bogus: 1}",
+    )
+    with pytest.raises(OnusConfigError, match="bogus"):
+        load_config(_write(tmp_path, text))
+
+
+# --- Fix 7: `positive:` silently ignored on mean/rate/sum --------------------
+
+
+def test_positive_on_a_rate_aggregate_is_rejected(tmp_path):
+    """{aggregate: rate, positive: abstained} reports overall route accuracy while
+    the author believes they gated the abstained class. Only precision/recall
+    consume `positive`."""
+    text = BASE.replace(
+        "abstention_recall: {from: route_match, aggregate: recall, positive: abstained}\n",
+        "abstention_recall: {from: route_match, aggregate: recall, positive: abstained}\n"
+        "  route_accuracy: {from: route_match, aggregate: rate, positive: abstained}\n",
+    )
+    with pytest.raises(OnusConfigError, match="positive"):
+        load_config(_write(tmp_path, text))

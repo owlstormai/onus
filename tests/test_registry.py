@@ -3,6 +3,7 @@ from typing import ClassVar
 
 import pytest
 
+import onus.graders  # noqa: F401  - registers the shipped graders under real names
 from onus import registry
 from onus.registry import (
     GRADERS,
@@ -237,3 +238,48 @@ def test_registries_are_isolated_between_tests():
     assert "loader_under_test" not in registry.LOADERS
     assert "tokenizer_under_test" not in registry.TOKENIZERS
     assert "dummy_grader" not in registry.GRADERS
+
+
+# --- Fix 3: grader parameters are never type-validated -----------------------
+
+
+def test_build_grader_rejects_a_bare_string_where_a_tuple_of_str_is_declared():
+    """The worst manifestation: a str is iterable, so `markers` would be consumed
+    one character at a time instead of being rejected outright."""
+    with pytest.raises(OnusConfigError, match="markers"):
+        build_grader({"grader": "abstention_declines", "markers": "cannot answer"})
+
+
+def test_build_grader_rejects_a_string_for_an_int_parameter():
+    with pytest.raises(OnusConfigError, match="k"):
+        build_grader({"grader": "retrieval_recall_at_k", "k": "five"})
+
+
+def test_build_grader_rejects_a_float_for_an_int_parameter():
+    with pytest.raises(OnusConfigError, match="k"):
+        build_grader({"grader": "retrieval_recall_at_k", "k": 5.5})
+
+
+def test_build_grader_rejects_a_bool_for_an_int_parameter():
+    """bool is a subclass of int; `k: true` must not silently mean k=1."""
+    with pytest.raises(OnusConfigError, match="k"):
+        build_grader({"grader": "retrieval_recall_at_k", "k": True})
+
+
+def test_build_grader_rejects_a_string_for_max_tool_calls():
+    with pytest.raises(OnusConfigError, match="max_tool_calls"):
+        build_grader({"grader": "trajectory_budget", "max_tool_calls": "eight"})
+
+
+def test_build_grader_accepts_expect_key_none_default_on_expect_label():
+    """`ExpectLabel.expect_key` is `str | None` -- the permissive fallback must
+    still let this legitimate shape through."""
+    grader = build_grader({"grader": "expect_label", "label": "urgent"})
+    assert grader.expect_key is None
+
+
+def test_build_grader_accepts_a_legitimate_markers_list():
+    grader = build_grader(
+        {"grader": "abstention_declines", "markers": ["cannot answer", "i decline"]}
+    )
+    assert list(grader.markers) == ["cannot answer", "i decline"]

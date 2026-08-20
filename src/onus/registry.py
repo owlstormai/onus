@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import typing
 from typing import Any, Callable, Iterable, Mapping
 
 from onus.types import Grader, Item, OnusConfigError
@@ -63,6 +64,36 @@ def get_tokenizer(name: str) -> Callable[[str], set[str]]:
     return TOKENIZERS[name]
 
 
+def _describe(expected: Any) -> str:
+    origin = typing.get_origin(expected)
+    if origin in (tuple, list):
+        return "a list of strings"
+    return getattr(expected, "__name__", str(expected))
+
+
+def _matches(value: Any, expected: Any) -> bool:
+    """Whether a config value satisfies a declared field annotation.
+
+    Deliberately narrow: it covers the shapes the shipped graders declare, and the
+    mistakes a hand-written YAML file actually makes. A bare string where a sequence
+    is declared is the important one — a str is iterable, so it would be consumed
+    per character rather than rejected.
+    """
+    origin = typing.get_origin(expected)
+    if origin in (tuple, list):
+        return isinstance(value, (list, tuple)) and all(isinstance(v, str) for v in value)
+    if expected is int:
+        # bool is a subclass of int; `k: true` must not silently mean k=1.
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected is float:
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected is bool:
+        return isinstance(value, bool)
+    if expected is str:
+        return isinstance(value, str)
+    return True  # unions, Optionals and anything else are left to the grader
+
+
 def build_grader(spec: Mapping[str, Any]) -> Grader:
     """Instantiate a grader from an onus.yaml entry.
 
@@ -90,6 +121,17 @@ def build_grader(spec: Mapping[str, Any]) -> Grader:
         raise OnusConfigError(
             f"grader {name!r} does not accept parameter(s) {unknown}; accepts {sorted(accepted)}"
         )
+    if dataclasses.is_dataclass(cls):
+        hints = typing.get_type_hints(cls)
+        for key, value in params.items():
+            expected = hints.get(key)
+            if expected is None:
+                continue
+            if not _matches(value, expected):
+                raise OnusConfigError(
+                    f"grader {name!r}: parameter {key!r} must be {_describe(expected)}, "
+                    f"got {type(value).__name__} {value!r}"
+                )
     # Check for omitted required parameters rather than catching TypeError from the
     # call. Catching would also wrap __post_init__, so a genuine TypeError from a
     # grader's own validation would be mislabelled as the user's config being wrong.

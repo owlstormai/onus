@@ -17,6 +17,19 @@ from onus.registry import build_grader
 from onus.types import Grader, OnusConfigError
 
 _NEEDS_POSITIVE = ("precision", "recall")
+_METRIC_KEYS = {"from", "aggregate", "positive"}
+_GATE_KEYS = {"floor", "zero_tolerance", "positive_control"}
+_TOP_LEVEL_KEYS = {"loader", "loader_args", "graders", "metrics", "gates"}
+
+
+def _reject_unknown_keys(body: Mapping[str, Any], known: set[str], where: str) -> None:
+    # Unknown parameters are already rejected in build_grader, with the rationale
+    # that a typo in a threshold parameter must not quietly grade with the default.
+    # A typo here is worse: `gate:` (singular) leaves `gates` entirely unset, so
+    # nothing can ever fail, and `floor:` inside a metric body is silently ignored.
+    unknown = sorted(set(body) - known)
+    if unknown:
+        raise OnusConfigError(f"{where} has unknown key(s) {unknown}; accepted: {sorted(known)}")
 
 
 @dataclass(frozen=True)
@@ -76,6 +89,7 @@ def _parse_metrics(raw: Any, graders: Mapping[str, Grader]) -> tuple[MetricSpec,
     out: list[MetricSpec] = []
     for name, body in raw.items():
         body = _require_mapping(body, f"metric {name!r}")
+        _reject_unknown_keys(body, _METRIC_KEYS, f"metric {name!r}")
         source = body.get("from")
         if source not in graders:
             raise OnusConfigError(
@@ -92,6 +106,15 @@ def _parse_metrics(raw: Any, graders: Mapping[str, Grader]) -> tuple[MetricSpec,
             raise OnusConfigError(
                 f"metric {name!r} uses {aggregation!r} and so requires a 'positive' class"
             )
+        if aggregation not in _NEEDS_POSITIVE and positive:
+            # Silently accepting it would leave the author believing they gated the
+            # named class, when `mean`/`rate`/`sum` never look at `positive` at all —
+            # `{aggregate: rate, positive: abstained}` reports overall route accuracy,
+            # not the abstained-class rate the author believes they configured.
+            raise OnusConfigError(
+                f"metric {name!r} sets 'positive' but aggregate {aggregation!r} does not "
+                f"use it; only {_NEEDS_POSITIVE} do"
+            )
         out.append(MetricSpec(name=name, source=source, aggregate=aggregation, positive=positive))
     return tuple(out)
 
@@ -101,6 +124,7 @@ def _parse_gates(raw: Any, metrics: Mapping[str, MetricSpec]) -> tuple[GateSpec,
     out: list[GateSpec] = []
     for name, body in raw.items():
         body = _require_mapping(body, f"gate {name!r}")
+        _reject_unknown_keys(body, _GATE_KEYS, f"gate {name!r}")
         if name not in metrics:
             raise OnusConfigError(
                 f"gate {name!r} names no configured metric; configured: {sorted(metrics)}"
@@ -172,6 +196,7 @@ def _check_determinism(
 
 def load_config(path: str | Path) -> Config:
     raw = _require_mapping(read_yaml(path, "config"), f"{path}")
+    _reject_unknown_keys(raw, _TOP_LEVEL_KEYS, f"{path}")
     loader = raw.get("loader")
     if not isinstance(loader, str) or not loader:
         raise OnusConfigError("'loader' must be a registered loader name")
