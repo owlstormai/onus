@@ -1,6 +1,6 @@
 """Optional Python driver: run a callable over the items and write the trace.
 
-Nothing in onus.core or onus.report imports this module. It exists so a Python
+Nothing in onus.grade or onus.report imports this module. It exists so a Python
 consumer need not hand-roll the loop; a consumer in any other language writes
 onus-trace.jsonl itself and never touches this file.
 
