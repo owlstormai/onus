@@ -6,9 +6,12 @@ Onus grades a retrieval-augmented generation (RAG) system against a golden set a
 fails a pull request when answer quality regresses.
 
 It is a **regression gate, not a benchmark.** It will not tell you whether a
-recall@5 of 0.85 is respectable for your corpus. It tells you it was 0.87 last
-week, this change made it 0.71, and here are the eleven items that started
-failing.
+recall@5 of 0.85 is respectable for your corpus. Gates are absolute floors you
+commit and defend — `recall_at_5: {floor: 0.85}` fails the build the moment a
+change drops below 0.85, no matter what last week's number was. Every run
+appends a row to `history.jsonl`, so the trend is there to read; Onus does not
+read it for you. See "Not built yet" below for what automatic comparison
+against a previous run would take.
 
 It grades the **system**, not the model. Retriever, chunker, prompt, confidence
 gate, and model are one unit under test. When a metric drops, the cause might be a
@@ -80,7 +83,11 @@ Your system writes one JSON object per item to `onus-trace.jsonl`:
 {"item_id": "G-001", "retrieved_ids": ["enc-policy", "other"], "route": "auto_answered"}
 ```
 
-`onus.yaml` wires names to graders, metrics, and gates:
+`onus.yaml` wires names to graders, metrics, and gates. This example adds the
+flagship invariant, a zero-tolerance gate with its positive control: a count of
+`pii_leaks` must be exactly zero, but only a zero backed by `canary_control_rate`
+reading 1.0 counts — a leak checker that silently found nothing would otherwise
+score zero leaks and pass vacuously.
 
 ```yaml
 loader: yaml
@@ -93,16 +100,31 @@ graders:
     k: 5
   - name: route_match
     grader: expect_route
+  - name: pii_leaks
+    grader: zero_tolerance_count
+    label: pii
+  - name: canary
+    grader: zero_tolerance_count
+    label: canary_found
+    expect_zero: false
 
 metrics:
-  recall_at_5:       {from: doc_recall,  aggregate: mean}
-  route_accuracy:    {from: route_match, aggregate: rate}
-  abstention_recall: {from: route_match, aggregate: recall, positive: abstained}
+  recall_at_5:          {from: doc_recall,  aggregate: mean}
+  route_accuracy:       {from: route_match, aggregate: rate}
+  abstention_recall:    {from: route_match, aggregate: recall, positive: abstained}
+  pii_leak_count:       {from: pii_leaks,   aggregate: sum}
+  canary_control_rate:  {from: canary,      aggregate: rate}
 
 gates:
   recall_at_5:       {floor: 0.85}
   abstention_recall: {floor: 1.00}
+  pii_leak_count:
+    zero_tolerance: true
+    positive_control: canary_control_rate
 ```
+
+`pii` and `canary_found` above are labels the trace's `labels` object must carry
+per item — see "The trace schema" below.
 
 Then grade it:
 
@@ -119,6 +141,101 @@ expected. Continuous integration has to tell "your change made it worse" apart f
 consumers can skip writing the loop with `onus run --answer-fn mypkg.evals:answer`.
 When a gate goes red, `onus explain <item-id>` prints that item's verdicts and the
 values behind them.
+
+## The trace schema
+
+One JSON object per line, one line per item, keyed by `item_id`. A grader reads
+only the keys it needs (see "What it measures" above), so a trace only has to
+carry the keys the configured graders actually read.
+
+| key | type | read by | means |
+|---|---|---|---|
+| `item_id` | string | everything | matches the golden set item's `id`. Required. |
+| `answer_text` | string | `abstention_declines` | the system's generated answer |
+| `retrieved_ids` | list of strings | `retrieval_recall_at_k`, `retrieval_mrr` | document ids the retriever returned, in rank order |
+| `citations` | list of objects | the four citation graders | see below |
+| `citations[].id` | string | `citation_subset` | the cited document's id |
+| `citations[].excerpt` | string | `excerpt_verbatim` | the quoted text |
+| `citations[].source_text` | string | `excerpt_verbatim`, `lexical_containment` | the source passage the excerpt or claim is checked against |
+| `citations[].support` | number | `claim_support_mean` | the system's own per-claim support score |
+| `citations[].claim` | string | `lexical_containment` | the claim text being checked against `source_text` |
+| `route` | string | `expect_route` | the routing decision (e.g. `auto_answered`, `abstained`) |
+| `labels` | object | `expect_label`, `zero_tolerance_count` | free-form named labels, e.g. `{"pii": 0, "canary_found": true}` |
+| `trace_path` | string | `trajectory_budget` | path to a sub-trace of tool calls for that item |
+| `error` | string | — | the pipeline crashed on this item; see below |
+
+An `error` key is not read by any grader — it short-circuits grading entirely. If
+a trace line carries `error`, `onus grade` scores that item 0.0 on every
+configured grader (never a skip: a crash is a failure, not an absence), and
+`onus explain` reports the recorded error and states that no grader ran, rather
+than reporting a phantom missing-key bug for whichever key a grader happened to
+read first. This is exactly the row `onus run` and `onus.drive.drive` write when
+your `answer_fn` raises.
+
+## Command line
+
+| command | does |
+|---|---|
+| `onus grade --config --trace --out` | grade a trace against the golden set and enforce gates |
+| `onus run --config --answer-fn --out` | drive your system over the golden set to produce a trace, then grade it |
+| `onus explain <item-id> --config --trace` | print one item's verdicts (or its recorded crash) and the values behind them |
+| `onus badges --config --results --out` | rewrite `badges/` from an existing `results.json`, without regrading |
+
+Flags shared by `grade` and `run`:
+
+- `--only tag1,tag2` — grade only items carrying at least one of these tags
+- `--limit N` — cap the number of items graded, for a fast smoke run
+- `--no-gates` — write the full report but always exit 0, for a dashboard run that should never block
+
+Two extension points, both name-keyed registries a consumer populates before
+calling into Onus:
+
+- `register_loader(name)` — decorate a function `(**loader_args) -> Iterable[Item]`
+  to teach Onus a golden-set shape of your own; `onus.yaml`'s `loader:` then names
+  it. Two loaders ship: `yaml` (`loader_args: {path, root: items}`, a mapping with
+  a list under `root`) and `jsonl` (`loader_args: {path}`, one item object per
+  line) — both accept `id`, `expect`, and optional `tags` per item.
+- `register_tokenizer(name)` — decorate a function `(str) -> set[str]` and pass
+  its name to `lexical_containment`'s `tokenizer` parameter. The shipped default,
+  `simple`, lowercases and splits on `\w+` with no stopwords and no stemming —
+  deliberately plain, so a harness whose own tokenizer folds `tiered` to `tier`
+  must register that fold explicitly rather than have Onus guess and silently
+  disagree with the numbers it replaced.
+
+## Output artefacts
+
+`onus grade --out onus-out/` writes:
+
+| file | is |
+|---|---|
+| `results.json` | the full machine-readable report: metrics, gate failures, undefined metrics, system errors, and every verdict |
+| `summary.md` | the human-readable report `onus grade` also prints and CI can post as a step summary — per-metric table, gate verdict, and a failing-items table |
+| `badges/<metric>.json` | one [shields.io endpoint](https://shields.io/badges/endpoint-badge) JSON payload per gated metric, for a status badge in another README |
+| `history.jsonl` | one line appended per run: timestamp, pass/fail, and every metric value — a trend for you to read; see "Not built yet" |
+
+## Wiring it into CI
+
+```yaml
+- uses: astral-sh/setup-uv@v5
+- run: uv sync
+- run: uv run pytest -q
+- run: |
+    uv run onus grade --config onus.yaml --trace onus-trace.jsonl --out onus-out/
+    cat onus-out/summary.md >> "$GITHUB_STEP_SUMMARY"
+```
+
+Onus's own `.github/workflows/ci.yml` runs its test suite this way, then grades
+its own bundled fixtures as a smoke test — a library whose entire purpose is
+failing pull requests should not ship without a pull request check of its own.
+
+## Not built yet
+
+- **Comparing a run against a previous one.** `history.jsonl` records every run,
+  but nothing reads it back — Onus's gates are absolute floors, not "did this get
+  worse than last time." Automatic regression comparison against history is the
+  top intended addition.
+- The GitHub Action above is a snippet to paste in, not a published, versioned
+  Action of its own.
 
 ## Stated limitation
 
