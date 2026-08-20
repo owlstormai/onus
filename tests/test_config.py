@@ -208,6 +208,45 @@ gates:
     assert [g.metric for g in cfg.gates] == ["recall_at_5"]
 
 
+def test_a_nondeterministic_positive_control_is_rejected(tmp_path, monkeypatch):
+    """A control held by a non-deterministic grader cannot prove the gate it guards."""
+    from dataclasses import dataclass
+    from typing import ClassVar
+
+    from onus.registry import GRADERS
+    from onus.types import Item, Observation, Verdict
+
+    @dataclass(frozen=True)
+    class Judge:
+        name: ClassVar[str] = "model_judge"
+        reads: ClassVar[tuple[str, ...]] = ("answer_text",)
+        deterministic: ClassVar[bool] = False
+
+        def __call__(self, item: Item, obs: Observation) -> Verdict:
+            return Verdict(self.name, item.id, 1.0, "vibes")
+
+    monkeypatch.setitem(GRADERS, "model_judge", Judge)
+    text = """
+loader: yaml
+loader_args: {path: x.yaml}
+graders:
+  - name: leaks
+    grader: zero_tolerance_count
+    label: foreign_leaks
+  - name: judged_control
+    grader: model_judge
+metrics:
+  isolation_leaks: {from: leaks, aggregate: sum}
+  control_rate: {from: judged_control, aggregate: rate}
+gates:
+  isolation_leaks:
+    zero_tolerance: true
+    positive_control: control_rate
+"""
+    with pytest.raises(OnusConfigError, match="is not deterministic"):
+        load_config(_write(tmp_path, text))
+
+
 def test_precision_metric_without_positive_is_rejected(tmp_path):
     text = BASE.replace(", positive: abstained", "")
     with pytest.raises(OnusConfigError, match="requires a 'positive'"):

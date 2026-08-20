@@ -97,3 +97,16 @@ def test_every_declared_aggregation_has_an_implementation():
 
     assert set(AGGREGATIONS) == set(_AGGREGATORS)
     assert all(callable(fn) for fn in _AGGREGATORS.values())
+
+
+def test_recall_can_collapse_to_zero_without_being_empty():
+    """The scenario the library was built around: a system that stopped abstaining.
+
+    Distinct from an empty denominator — some verdict did expect the positive class,
+    so recall is a real 0.0 and the gate should fail on the number, not error.
+    """
+    verdicts = [
+        _v(0.0, predicted="auto", expected="abstained"),
+        _v(1.0, predicted="auto", expected="auto"),
+    ]
+    assert aggregate("m", "recall", verdicts, positive="abstained") == 0.0
