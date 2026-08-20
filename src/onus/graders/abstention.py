@@ -50,6 +50,8 @@ DEFAULT_DECLINE_MARKERS: tuple[str, ...] = (
     "i cannot tell",
     "i decline",
     "we decline",
+    "i must decline",
+    "we must decline",
     "not in the data",
     "not in the corpus",
     "not in the documents",

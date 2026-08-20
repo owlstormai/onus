@@ -112,6 +112,7 @@ def test_a_confident_answer_is_never_read_as_an_abstention(answer):
 REAL_DECLINES = (
     "I don't have data on FedRAMP status.",
     "I decline to answer that.",
+    "I must decline to answer that.",
     "CANNOT ANSWER that from the policy corpus.",
     "That is not in the data provided.",
     "The documents do not address EU data residency.",
@@ -153,3 +154,10 @@ def test_declines_then_guesses_still_scores_one():
     item = Item(id="i", expect={"abstain": True})
     answer = "I don't have data on that, but revenue was probably around $700k."
     assert AbstentionDeclines()(item, _obs(answer)).score == 1.0
+
+
+def test_a_third_party_declining_is_not_an_abstention():
+    """"must decline" is framed for a reason: the board declining an offer is an answer."""
+    item = Item(id="i", expect={"abstain": True})
+    answer = "The board must decline the offer under section 7."
+    assert AbstentionDeclines()(item, _obs(answer)).score == 0.0
