@@ -2,8 +2,123 @@
 
 **The burden of proof is on the answer.**
 
-Onus grades a retrieval-augmented generation (RAG) system against a golden set and
-fails a pull request when answer quality regresses.
+[![CI](https://github.com/owlstormai/onus/actions/workflows/ci.yml/badge.svg)](https://github.com/owlstormai/onus/actions/workflows/ci.yml)
+
+Onus grades a retrieval-augmented generation (RAG) system against a golden set
+and fails a pull request when answer quality regresses. It is a **regression
+gate, not a benchmark** — a `floor` gate is a line you commit and defend, a
+`drop` gate catches a quiet decline against last week's number, and a
+`zero_tolerance` gate is built so it cannot pass by doing nothing.
+
+Here is what that looks like on a real, if quiet, regression: retrieval got
+worse on two items, and a third item's pipeline crashed outright.
+
+```text
+$ uv run onus grade --config examples/quickstart/onus.yaml \
+    --trace examples/quickstart/trace-regressed.jsonl \
+    --out examples/quickstart/onus-out-regressed/ \
+    --baseline examples/quickstart/history.jsonl
+
+# Onus results
+
+| Metric | Value | Gate | Baseline |
+|---|---|---|---|
+| recall_at_5 | 0.710 | max drop 0.020 | 0.870 (Δ -0.160) |
+| route_accuracy | 0.833 | reported only | — |
+| abstention_recall | 1.000 | floor 1.000 | — |
+| citation_accuracy | 0.800 | reported only | — |
+| excerpt_verbatim_rate | 0.500 | reported only | — |
+| pii_leak_count | undefined | must be 0 | — |
+| canary_control_rate | 0.833 | reported only | — |
+
+**Gates:** FAILED
+
+- recall_at_5: 0.710 is 0.160 below the baseline 0.870 (max allowed drop 0.020)
+- pii_leak_count: undefined — 1 item(s) recorded a system error, so a raw count cannot be trusted: ['SQ-006']
+
+**Undefined metrics:**
+- pii_leak_count: 1 item(s) recorded a system error, so a raw count cannot be trusted: ['SQ-006']
+
+**System errors on 1 item(s):** SQ-006
+
+## Failing items (3)
+
+| Grader | Item | Detail |
+|---|---|---|
+| doc_recall | SQ-001 | 4/5 expected docs in top-5; missing ['sec-least-privilege'] |
+| doc_recall | SQ-002 | 3/4 expected docs in top-5; missing ['sec-risk-tiering'] |
+| — | SQ-006 | system error: RuntimeError: embedding lookup timed out after 30s connecting to the vector store (no grader ran) |
+
+$ echo $?
+1
+```
+
+Note the `pii_leak_count` row: it reports `undefined`, not a falsely clean
+`0`, because one item behind that count never ran — see "What went wrong
+building this" below for the bug that used to let a crash like that vanish.
+
+The single most useful artefact in the project is `onus explain` on one
+failing item — every configured grader's verdict, with the value and the
+reason behind it, skip reasons included:
+
+```text
+$ uv run onus explain SQ-002 --config examples/quickstart/onus.yaml \
+    --trace examples/quickstart/trace-regressed.jsonl
+
+item SQ-002  tags=['core']
+  expect: {"doc_ids": ["sec-vendor-risk", "sec-subprocessor-list", "sec-soc2-requirement", "sec-risk-tiering"], "route": "auto_answered"}
+  doc_recall               fail   0.750  3/4 expected docs in top-5; missing ['sec-risk-tiering']
+  route_match              pass   1.000  expected route 'auto_answered', got 'auto_answered'
+  cite_subset              pass   1.000  cited ['sec-soc2-requirement', 'sec-subprocessor-list', 'sec-vendor-risk'] within the supporting set
+  excerpt_check            skip    skip  item does not opt into excerpt checking
+  pii_leaks                pass   1.000  pii=0 (wanted 0)
+  canary                   pass   1.000  canary_found=True (wanted non-zero)
+```
+
+## Try it
+
+Both commands run verbatim from a fresh clone, run from the **repository
+root** — `loader_args.path` in `onus.yaml` resolves against the working
+directory, not the config file, so the paths below only line up from there.
+
+```bash
+uv run onus grade --config examples/quickstart/onus.yaml \
+  --trace examples/quickstart/trace-good.jsonl \
+  --out examples/quickstart/onus-out-good/ \
+  --baseline examples/quickstart/history.jsonl
+```
+
+Passes: every item retrieves what it should, the one abstention item
+declines, and the leak scanner's canary probe proves it was live. Exit code
+`0`.
+
+```bash
+uv run onus grade --config examples/quickstart/onus.yaml \
+  --trace examples/quickstart/trace-regressed.jsonl \
+  --out examples/quickstart/onus-out-regressed/ \
+  --baseline examples/quickstart/history.jsonl
+```
+
+The failing run pasted above. Exit code `1`. See
+[`examples/quickstart/README.md`](examples/quickstart/README.md) for exactly
+what each command demonstrates, including the golden set and config behind
+them.
+
+### Installing
+
+Not published to a package index yet, so install from the repository:
+
+```bash
+uv add git+https://github.com/owlstormai/onus
+```
+
+Or, to work on Onus itself:
+
+```bash
+git clone https://github.com/owlstormai/onus && cd onus && uv sync
+```
+
+## The four rules
 
 It is a **regression gate, not a benchmark.** It will not tell you whether a
 recall@5 of 0.85 is respectable for your corpus. A `floor` gate is an absolute
@@ -20,14 +135,12 @@ recall_at_5: 0.710 is 0.160 below the baseline 0.870 (max allowed drop 0.020)
 ```
 
 A `drop` gate with no `--baseline` given is a configuration error, not a
-vacuous pass — see "The four rules" below.
+vacuous pass — the fourth rule below states this explicitly.
 
 It grades the **system**, not the model. Retriever, chunker, prompt, confidence
 gate, and model are one unit under test. When a metric drops, the cause might be a
 new chunk size, a reordered prompt, or a swapped embedding — Onus localises the
 drop to failing items with reasons, so you know where to look.
-
-## The four rules
 
 **A zero-tolerance gate must declare a positive control.** A gate of the form
 `count == 0` passes when the system does nothing at all. A retriever that silently
@@ -89,19 +202,7 @@ set. They measure different properties, so Onus names them apart and ships nothi
 called `faithfulness`. Collapsing them is how a harness starts lying about what it
 verified.
 
-## Quickstart
-
-Not published to a package index yet, so install from the repository:
-
-```bash
-uv add git+https://github.com/owlstormai/onus
-```
-
-Or, to work on Onus itself:
-
-```bash
-git clone https://github.com/owlstormai/onus && cd onus && uv sync
-```
+## Configuring `onus.yaml`
 
 Your system writes one JSON object per item to `onus-trace.jsonl`:
 
@@ -113,7 +214,8 @@ Your system writes one JSON object per item to `onus-trace.jsonl`:
 flagship invariant, a zero-tolerance gate with its positive control: a count of
 `pii_leaks` must be exactly zero, but only a zero backed by `canary_control_rate`
 reading 1.0 counts — a leak checker that silently found nothing would otherwise
-score zero leaks and pass vacuously.
+score zero leaks and pass vacuously. (This is the same shape of config the
+`examples/quickstart/` run above actually exercises, with the same names.)
 
 ```yaml
 loader: yaml
@@ -224,7 +326,8 @@ configured grader (never a skip: a crash is a failure, not an absence), and
 `onus explain` reports the recorded error and states that no grader ran, rather
 than reporting a phantom missing-key bug for whichever key a grader happened to
 read first. This is exactly the row `onus run` and `onus.drive.drive` write when
-your `answer_fn` raises.
+your `answer_fn` raises, and exactly what `SQ-006` above looks like in
+`examples/quickstart/trace-regressed.jsonl`.
 
 ## Command line
 
@@ -289,8 +392,10 @@ and save the freshly appended one after. A first CI run with nothing to restore
 should use `--no-baseline` instead, or the `drop` gate above fails to load.
 
 Onus's own `.github/workflows/ci.yml` runs its test suite this way, then grades
-its own bundled fixtures as a smoke test — a library whose entire purpose is
-failing pull requests should not ship without a pull request check of its own.
+its own bundled fixtures as a smoke test, then grades the quickstart example's
+clean trace the same way — a library whose entire purpose is failing pull
+requests should not ship without a pull request check of its own, or an example
+that can quietly rot.
 
 ## Not built yet
 
@@ -310,6 +415,46 @@ Lexical containment cannot confirm that a fluent paraphrase sharing no tokens wi
 its source is correct. That is a real ceiling, and it is the right trade for
 something whose job is to fail builds: a gate needs a low false-alarm rate and a
 readable reason far more than it needs nuance.
+
+## What went wrong building this
+
+Every implementation task in this repository was reviewed by an independent agent
+instructed to try to break the code — reproduce a failure, not read the diff and
+nod — and that review found defects a passing test suite did not. No other
+portfolio repository here documents this, and it should. Five of the sharper
+findings:
+
+- **`doc_ids: policy-42`** — one missing pair of brackets in YAML. Strings are
+  iterable, so it graded **per character**, reporting a perfect retrieval as
+  `0/9 expected docs in top-5; missing ['p','o','l','i','c','y','-','4','2']`.
+  Fixed by validating the shape in one shared place; a bad expectation is now a
+  config error.
+- **`markers: cannot answer`** — a bare string where a list was expected. It
+  matched the letter `c`, so a confidently fabricated dollar figure scored a
+  **perfect abstention** on an item that should have been refused. Same root
+  cause as the above, one directory away, which is why the fix became a single
+  mechanism in `build_grader` rather than eleven patches.
+- **A crashed pipeline vanished from a zero-tolerance count.** `grade` correctly
+  scores a crashed item 0.0 so it cannot shrink a denominator — but never set
+  `value`, and `sum` filters on `value is not None`. So `isolation_leaks: 0.0`
+  was reported for a run that never measured half its items. It survived 251
+  passing tests because every `grade` test hand-built a `Config` and every
+  `config` test stopped before calling `grade` — the seam was untested. Now it
+  is, end to end.
+- **`"No evidence of foreign leaks was found; all accounts are clean."`** scored
+  a **perfect abstention**. Eight of ten realistic business answers did.
+  Removing bare words like `"decline"` had treated the symptom; the real defect
+  was that substring matching has no notion of *who a phrase is about*. Markers
+  now carry a first-person or evidence-referring frame, and a guard test
+  enforces that structurally so the class cannot return.
+- **`drop: .nan`** — YAML 1.1 parses it as a real float and every comparison
+  against NaN is `False`, so the gate could never fire. Found by an agent asked
+  to try to make a gate pass vacuously; fixed for `drop`, for values read back
+  from `history.jsonl`, and for `floor`.
+
+Almost none of these were logic errors. Nearly all were Python quietly producing
+an answer where a stricter reading would have raised — precisely the failure
+mode a tool whose whole job is failing builds cannot afford.
 
 ## Licence
 
