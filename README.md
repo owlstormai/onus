@@ -62,8 +62,16 @@ verified.
 
 ## Quickstart
 
+Not published to a package index yet, so install from the repository:
+
 ```bash
-uv add onus
+uv add git+https://github.com/owlstormai/onus
+```
+
+Or, to work on Onus itself:
+
+```bash
+git clone https://github.com/owlstormai/onus && cd onus && uv sync
 ```
 
 Your system writes one JSON object per item to `onus-trace.jsonl`:
