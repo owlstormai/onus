@@ -23,7 +23,7 @@ from onus.drive import AnswerFn, drive
 from onus.files import ensure_dir, read_text
 from onus.grade import GradeReport, grade, load_trace
 from onus.registry import get_loader
-from onus.report import badge_payload, write_all
+from onus.report import gate_badge_payload, write_all
 from onus.types import Item, OnusConfigError, OnusError
 
 EXIT_OK, EXIT_GATE_FAILED, EXIT_BROKEN = 0, 1, 2
@@ -151,14 +151,18 @@ def _run_badges(args: argparse.Namespace) -> int:
         results = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise OnusConfigError(f"{args.results}: not valid JSON: {exc}") from exc
+    if not isinstance(results, dict) or not isinstance(results.get("metrics"), dict):
+        # A wrong-shaped results.json — not an object, or with no 'metrics' object —
+        # must not reach dict indexing and raise KeyError/TypeError past the command
+        # line's OnusError handling.
+        raise OnusConfigError(f"{args.results}: missing or malformed 'metrics' object")
+    metrics = results["metrics"]
     badge_dir = ensure_dir(Path(args.out) / "badges", "badge directory")
     for gate in config.gates:
-        payload = badge_payload(
-            gate.metric,
-            float(results["metrics"][gate.metric]),
-            gate.floor,
-            zero_tolerance=gate.zero_tolerance,
-        )
+        # Reuse write_badges' undefined-metric branch via gate_badge_payload rather
+        # than reimplementing it — that reimplementation is exactly what dropped the
+        # None case here in the first place.
+        payload = gate_badge_payload(gate, metrics.get(gate.metric))
         (badge_dir / f"{gate.metric}.json").write_text(json.dumps(payload) + "\n")
     print(f"onus: wrote {len(config.gates)} badges to {badge_dir}")
     return EXIT_OK
@@ -178,6 +182,13 @@ def main(argv: list[str] | None = None) -> int:
         # One base covers configuration errors, unevaluable items, and empty
         # metrics. A tuple here would go stale the first time a fourth is added.
         print(f"onus: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return EXIT_BROKEN
+    except Exception as exc:  # noqa: BLE001 - a floor under the exit-code contract
+        # Every known failure mode raises OnusError and is handled above. This exists
+        # so an unforeseen one still exits 2 rather than 1: Python's default for an
+        # unhandled exception is 1, which collides with "a gate failed" and would have
+        # continuous integration report a config typo as a quality regression.
+        print(f"onus: unexpected {type(exc).__name__}: {exc}", file=sys.stderr)
         return EXIT_BROKEN
 
 

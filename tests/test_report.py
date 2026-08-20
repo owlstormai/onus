@@ -1,8 +1,15 @@
 import json
+from pathlib import Path
 
 from onus.config import Config, GateSpec, MetricSpec
 from onus.grade import GradeReport
-from onus.report import MAX_SUMMARY_FAILURES, append_history, badge_payload, write_all
+from onus.report import (
+    MAX_SUMMARY_FAILURES,
+    append_history,
+    badge_payload,
+    gate_badge_payload,
+    write_all,
+)
 from onus.types import Verdict
 
 
@@ -124,3 +131,53 @@ def test_history_appends_rather_than_overwrites(tmp_path):
     assert len(lines) == 2
     assert json.loads(lines[0])["ran_at"] == "2026-08-19T00:00:00+00:00"
     assert json.loads(lines[1])["metrics"]["recall_at_5"] == 0.5
+
+
+# --- Fix 4: extracted per-gate badge payload, shared with the CLI -----------
+
+
+def test_gate_badge_payload_handles_an_undefined_metric():
+    gate = GateSpec("recall_at_5", floor=0.85)
+    payload = gate_badge_payload(gate, None)
+    assert payload["message"] == "undefined"
+    assert payload["color"] == "red"
+
+
+def test_gate_badge_payload_matches_badge_payload_for_a_defined_metric():
+    gate = GateSpec("recall_at_5", floor=0.85)
+    assert gate_badge_payload(gate, 0.9) == badge_payload("recall_at_5", 0.9, 0.85)
+
+
+# --- Fix 9: no encoding="utf-8" anywhere --------------------------------------
+
+
+def test_write_all_uses_utf8_encoding_for_every_write(tmp_path, monkeypatch):
+    write_text_calls = []
+    open_calls = []
+    real_write_text = Path.write_text
+    real_open = Path.open
+
+    def spy_write_text(self, *args, **kwargs):
+        write_text_calls.append((args, kwargs))
+        return real_write_text(self, *args, **kwargs)
+
+    def spy_open(self, *args, **kwargs):
+        open_calls.append((args, kwargs))
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", spy_write_text)
+    monkeypatch.setattr(Path, "open", spy_open)
+
+    write_all(_report(), _config(), tmp_path)
+
+    assert write_text_calls, "expected write_text to be used by write_all"
+    assert all(kwargs.get("encoding") == "utf-8" for _, kwargs in write_text_calls)
+
+    # append_history opens history.jsonl in "a" mode, positionally or by keyword.
+    append_opens = [
+        (args, kwargs)
+        for args, kwargs in open_calls
+        if (args and args[0] == "a") or kwargs.get("mode") == "a"
+    ]
+    assert append_opens, "expected append_history to open history.jsonl in append mode"
+    assert all(kwargs.get("encoding") == "utf-8" for _, kwargs in append_opens)

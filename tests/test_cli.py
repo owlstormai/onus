@@ -1,9 +1,14 @@
+import argparse
 import json
+from dataclasses import dataclass
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 
-from onus.cli import main
+from onus import registry as onus_registry
+from onus.cli import _run_badges, main
+from onus.types import Item, Observation, OnusConfigError, Verdict
 
 FIXTURES = Path("tests/fixtures")
 
@@ -181,3 +186,98 @@ def test_run_rejects_an_unimportable_answer_fn(tmp_path, capsys):
     ])
     assert code == 2
     assert "nope" in capsys.readouterr().err
+
+
+# --- Fix 1: a bare `except Exception` floor in main() -----------------------
+
+
+@dataclass(frozen=True)
+class _ExplodingGrader:
+    """A registered grader that raises something other than OnusError.
+
+    `explain` calls a grader directly with no try/except around it (unlike
+    `grade`'s loop, which Fix 5 hardens separately), so this is the cleanest
+    reproduction of "some unforeseen exception must still exit 2".
+    """
+
+    name: ClassVar[str] = "exploding_grader"
+    reads: ClassVar[tuple[str, ...]] = ()
+    deterministic: ClassVar[bool] = True
+
+    def __call__(self, item: Item, obs: Observation) -> Verdict:
+        raise ZeroDivisionError("boom")
+
+
+@pytest.fixture
+def _registered_exploding_grader():
+    onus_registry.register_grader(_ExplodingGrader)
+    try:
+        yield "exploding_grader"
+    finally:
+        del onus_registry.GRADERS["exploding_grader"]
+
+
+def test_main_converts_an_unexpected_exception_to_exit_two(tmp_path, _registered_exploding_grader, capsys):
+    cfg = tmp_path / "onus.yaml"
+    cfg.write_text(
+        "loader: yaml\n"
+        "loader_args:\n"
+        "  path: tests/fixtures/items.yaml\n"
+        "graders:\n"
+        "  - name: boom\n"
+        "    grader: exploding_grader\n"
+        "metrics:\n"
+        "  boom_metric: {from: boom, aggregate: mean}\n"
+    )
+    code = main([
+        "explain", "G-001",
+        "--config", str(cfg),
+        "--trace", str(FIXTURES / "trace.jsonl"),
+    ])
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "ZeroDivisionError" in err
+
+
+# --- Fix 4: `onus badges` crashes on any red run with an undefined metric ---
+
+
+def _badges_args(config, results, out):
+    return argparse.Namespace(config=config, results=results, out=out)
+
+
+def test_run_badges_raises_config_error_when_results_missing_metrics_key(tmp_path):
+    bad_results = tmp_path / "results.json"
+    bad_results.write_text(json.dumps({"passed": True}))
+    with pytest.raises(OnusConfigError, match="metrics"):
+        _run_badges(_badges_args(FIXTURES / "onus.yaml", bad_results, tmp_path / "out"))
+
+
+def test_run_badges_rejects_a_wrong_shaped_results_json(tmp_path):
+    bad_results = tmp_path / "results.json"
+    bad_results.write_text(json.dumps([1, 2, 3]))
+    with pytest.raises(OnusConfigError):
+        _run_badges(_badges_args(FIXTURES / "onus.yaml", bad_results, tmp_path / "out"))
+
+
+def test_run_badges_handles_an_undefined_metric_without_crashing(tmp_path):
+    results = tmp_path / "results.json"
+    results.write_text(json.dumps({"metrics": {"recall_at_5": None, "abstention_recall": None}}))
+    code = _run_badges(_badges_args(FIXTURES / "onus.yaml", results, tmp_path / "out"))
+    assert code == 0
+    payload = json.loads((tmp_path / "out" / "badges" / "recall_at_5.json").read_text())
+    assert payload["message"] == "undefined"
+    assert payload["color"] == "red"
+
+
+def test_badges_command_exits_two_on_missing_metrics_key(tmp_path):
+    """End-to-end confirmation through main(), not just the unit-level check above."""
+    bad_results = tmp_path / "results.json"
+    bad_results.write_text(json.dumps({"passed": True}))
+    code = main([
+        "badges",
+        "--config", str(FIXTURES / "onus.yaml"),
+        "--results", str(bad_results),
+        "--out", str(tmp_path / "out"),
+    ])
+    assert code == 2

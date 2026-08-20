@@ -1,3 +1,6 @@
+from dataclasses import dataclass
+from typing import ClassVar
+
 import pytest
 
 import onus.graders  # noqa: F401
@@ -5,7 +8,7 @@ from onus.config import Config, GateSpec, MetricSpec
 from onus.grade import GradeReport, grade, load_trace
 from onus.graders.retrieval import RecallAtK
 from onus.loaders import load_yaml_items
-from onus.types import Item, Unevaluable
+from onus.types import Item, Observation, OnusConfigError, Unevaluable, Verdict
 
 
 def test_load_trace_keys_observations_by_item_id(tmp_path):
@@ -31,6 +34,20 @@ def test_load_trace_rejects_duplicate_item_ids(tmp_path):
     path = tmp_path / "t.jsonl"
     path.write_text('{"item_id": "a"}\n{"item_id": "a"}\n')
     with pytest.raises(Unevaluable, match="duplicate"):
+        load_trace(path)
+
+
+def test_load_trace_rejects_a_line_that_is_valid_json_but_not_an_object(tmp_path):
+    path = tmp_path / "t.jsonl"
+    path.write_text('{"item_id":"G-001","route":"x"}\n[1,2]\n')
+    with pytest.raises(Unevaluable, match="not a JSON object"):
+        load_trace(path)
+
+
+def test_load_trace_rejects_a_bare_scalar_line(tmp_path):
+    path = tmp_path / "t.jsonl"
+    path.write_text("42\n")
+    with pytest.raises(Unevaluable, match="not a JSON object"):
         load_trace(path)
 
 
@@ -232,3 +249,81 @@ gates:
     assert "recorded a system error" in report.undefined["isolation_leaks"]
     assert report.passed is False
     assert any("isolation_leaks" in f for f in report.gate_failures)
+
+
+# --- Fix 5: an exception from a user-registered grader escapes as exit 1 ----
+
+
+@dataclass(frozen=True)
+class _OutOfRangeGrader:
+    """Returns a Verdict whose score is outside [0.0, 1.0] -- Verdict.__post_init__
+    raises ValueError for this, the exact reproduction the review names."""
+
+    name: ClassVar[str] = "out_of_range"
+    reads: ClassVar[tuple[str, ...]] = ()
+    deterministic: ClassVar[bool] = True
+
+    def __call__(self, item: Item, obs: Observation) -> Verdict:
+        return Verdict(self.name, item.id, 1.5, "bad score")
+
+
+@dataclass(frozen=True)
+class _DivideByZeroGrader:
+    name: ClassVar[str] = "divides_by_zero"
+    reads: ClassVar[tuple[str, ...]] = ()
+    deterministic: ClassVar[bool] = True
+
+    def __call__(self, item: Item, obs: Observation) -> Verdict:
+        return Verdict(self.name, item.id, 1 / 0, "unreachable")
+
+
+def _config_with_grader(label, grader_instance):
+    return Config(
+        loader="yaml",
+        loader_args={},
+        graders={label: grader_instance},
+        metrics=(MetricSpec(f"{label}_metric", label, "mean"),),
+        gates=(),
+    )
+
+
+def test_grade_wraps_an_out_of_range_verdict_as_unevaluable(tmp_path):
+    items = [Item(id="a", expect={})]
+    obs = _obs_map(tmp_path, ['{"item_id": "a"}\n'])
+    config = _config_with_grader("boom", _OutOfRangeGrader())
+    with pytest.raises(Unevaluable) as excinfo:
+        grade(config, items, obs)
+    assert "boom" in str(excinfo.value)
+    assert "a" in str(excinfo.value)
+
+
+def test_grade_wraps_a_grader_zerodivisionerror_as_unevaluable(tmp_path):
+    items = [Item(id="a", expect={})]
+    obs = _obs_map(tmp_path, ['{"item_id": "a"}\n'])
+    config = _config_with_grader("boom", _DivideByZeroGrader())
+    with pytest.raises(Unevaluable, match="ZeroDivisionError"):
+        grade(config, items, obs)
+
+
+# --- Fix 8: zero selected items exits 1, not 2 -------------------------------
+
+
+def test_grade_raises_config_error_when_only_selects_nothing(tmp_path):
+    items = [Item(id="a", expect={"doc_ids": ["x"]}, tags=("t1",))]
+    obs = _obs_map(tmp_path, ['{"item_id": "a", "retrieved_ids": ["x"]}\n'])
+    with pytest.raises(OnusConfigError, match="only"):
+        grade(_config(), items, obs, only=("nonexistent-tag",))
+
+
+def test_grade_raises_config_error_on_a_negative_limit(tmp_path):
+    items = [Item(id="a", expect={"doc_ids": ["x"]})]
+    obs = _obs_map(tmp_path, ['{"item_id": "a", "retrieved_ids": ["x"]}\n'])
+    with pytest.raises(OnusConfigError, match="limit"):
+        grade(_config(), items, obs, limit=-1)
+
+
+def test_grade_raises_config_error_on_a_zero_limit(tmp_path):
+    items = [Item(id="a", expect={"doc_ids": ["x"]})]
+    obs = _obs_map(tmp_path, ['{"item_id": "a", "retrieved_ids": ["x"]}\n'])
+    with pytest.raises(OnusConfigError, match="limit"):
+        grade(_config(), items, obs, limit=0)

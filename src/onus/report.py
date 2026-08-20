@@ -10,7 +10,7 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
-from onus.config import Config
+from onus.config import Config, GateSpec
 from onus.files import ensure_dir
 from onus.grade import GradeReport
 
@@ -43,6 +43,24 @@ def badge_payload(
     }
 
 
+def gate_badge_payload(gate: GateSpec, value: float | None) -> dict:
+    """The badge payload for one gate, honouring an undefined (None) metric.
+
+    Shared by `write_badges` (fed a live GradeReport, where undefined metrics are
+    already `None`) and the `onus badges` CLI command (fed a persisted
+    results.json), so the undefined-metric branch is implemented exactly once
+    rather than reimplemented and forgotten in one of the two call sites.
+    """
+    if value is None:
+        return {
+            "schemaVersion": 1,
+            "label": f"onus: {gate.metric}",
+            "message": "undefined",
+            "color": "red",
+        }
+    return badge_payload(gate.metric, value, gate.floor, zero_tolerance=gate.zero_tolerance)
+
+
 def write_results(report: GradeReport, out_dir: Path) -> Path:
     ensure_dir(out_dir, "output directory")
     path = out_dir / "results.json"
@@ -71,7 +89,8 @@ def write_results(report: GradeReport, out_dir: Path) -> Path:
             },
             indent=2,
         )
-        + "\n"
+        + "\n",
+        encoding="utf-8",
     )
     return path
 
@@ -117,7 +136,7 @@ def write_summary(report: GradeReport, config: Config, out_dir: Path) -> Path:
         lines.append("")
 
     path = out_dir / "summary.md"
-    path.write_text("\n".join(lines))
+    path.write_text("\n".join(lines), encoding="utf-8")
     return path
 
 
@@ -125,20 +144,9 @@ def write_badges(report: GradeReport, config: Config, out_dir: Path) -> list[Pat
     badge_dir = ensure_dir(out_dir / "badges", "badge directory")
     written: list[Path] = []
     for gate in config.gates:
-        value = report.metrics[gate.metric]
-        if value is None:
-            payload = {
-                "schemaVersion": 1,
-                "label": f"onus: {gate.metric}",
-                "message": "undefined",
-                "color": "red",
-            }
-        else:
-            payload = badge_payload(
-                gate.metric, value, gate.floor, zero_tolerance=gate.zero_tolerance
-            )
+        payload = gate_badge_payload(gate, report.metrics[gate.metric])
         path = badge_dir / f"{gate.metric}.json"
-        path.write_text(json.dumps(payload) + "\n")
+        path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
         written.append(path)
     return written
 
@@ -152,7 +160,7 @@ def append_history(report: GradeReport, out_dir: Path, ran_at: str | None = None
         "n_items": report.n_items,
         "metrics": dict(report.metrics),
     }
-    with path.open("a") as fh:
+    with path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(row) + "\n")
     return path
 

@@ -15,7 +15,7 @@ from typing import Mapping, Sequence
 from onus.config import Config
 from onus.files import read_text
 from onus.metrics import aggregate
-from onus.types import EmptyMetric, Item, Observation, Unevaluable, Verdict
+from onus.types import EmptyMetric, Item, Observation, OnusConfigError, OnusError, Unevaluable, Verdict
 
 
 @dataclass(frozen=True)
@@ -57,6 +57,13 @@ def load_trace(path: str | Path) -> dict[str, Observation]:
             raise Unevaluable.malformed_trace(
                 f"{path}: line {lineno} is not valid JSON: {exc}"
             ) from exc
+        if not isinstance(record, dict):
+            # `42` and `[1, 2]` are valid JSON. Without this they reach .pop() and
+            # raise, escaping the command line's OnusError handling — the same guard
+            # trajectory.py already carries for its own sub-trace.
+            raise Unevaluable.malformed_trace(
+                f"{path}: line {lineno} is not a JSON object, got {type(record).__name__}"
+            )
         item_id = record.pop("item_id", None)
         if not isinstance(item_id, str) or not item_id:
             raise Unevaluable.malformed_trace(f"{path}: line {lineno} has no 'item_id'")
@@ -80,7 +87,19 @@ def grade(
     only: tuple[str, ...] | None = None,
     limit: int | None = None,
 ) -> GradeReport:
-    selected = _select(list(items), only, limit)
+    if limit is not None and limit < 1:
+        raise OnusConfigError(f"--limit must be at least 1, got {limit}")
+    items = list(items)
+    selected = _select(items, only, limit)
+    if not selected:
+        # A zero-item run is a misconfiguration, not a quality signal: every metric
+        # would come back undefined and every gate over it would fail, reporting a
+        # quality regression (exit 1) for what is actually a bad --only tag or an
+        # empty golden set (exit 2's job). `_scored` names this same failure mode.
+        raise OnusConfigError(
+            f"no items selected for grading: {len(items)} loaded, 0 matched "
+            f"(only={list(only) if only else None}, limit={limit})"
+        )
     verdicts: list[Verdict] = []
     by_label: dict[str, list[Verdict]] = {label: [] for label in config.graders}
     errors: list[str] = []
@@ -107,7 +126,21 @@ def grade(
                     errors.append(item.id)
                 errored.add(item.id)
             else:
-                verdict = grader(item, obs)
+                try:
+                    verdict = grader(item, obs)
+                except OnusError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - a third-party grader may raise anything
+                    # Shipped graders take care never to raise a non-OnusError, but a
+                    # consumer-registered one has no such discipline. Converting keeps
+                    # a broken grader an exit 2 rather than a phantom regression.
+                    raise Unevaluable(
+                        item.id, label, None,
+                        message=(
+                            f"item {item.id!r}: grader {label!r} raised "
+                            f"{type(exc).__name__}: {exc}"
+                        ),
+                    ) from exc
             verdicts.append(verdict)
             by_label[label].append(verdict)
 

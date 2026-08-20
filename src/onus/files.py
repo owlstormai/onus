@@ -19,8 +19,13 @@ from onus.types import OnusConfigError
 def read_text(path: str | Path, what: str) -> str:
     """Read a file, or raise OnusConfigError naming what was being read."""
     try:
-        return Path(path).read_text()
+        return Path(path).read_text(encoding="utf-8")
     except OSError as exc:
+        raise OnusConfigError(f"{path}: cannot read {what}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        # A non-ASCII trace under LC_ALL=C or an unset LANG raises this — a
+        # ValueError, not an OSError, so the handler above misses it and it would
+        # otherwise escape as an uncaught exception.
         raise OnusConfigError(f"{path}: cannot read {what}: {exc}") from exc
 
 
