@@ -2945,6 +2945,20 @@ git commit -m "feat: zero-tolerance count grader"
 > over an undefined metric** — treating "no data" as a pass is precisely the vacuous
 > green this library exists to prevent.
 
+> **Amended after code review, second pass.** The `recall` branch was an
+> unconditional fallthrough — no `elif aggregation == "recall"`, just a final
+> unguarded block, correct only by elimination. That mattered because `AGGREGATIONS`
+> was a hand-maintained tuple and Task 13's config validates against it: a name added
+> to the tuple without a matching branch would pass validation, pass `aggregate`'s
+> guard, fall through to the recall block, and return a plausible number **computed as
+> the wrong metric**, with no exception and nothing in the log. The aggregations are
+> now a dict of small named functions and `AGGREGATIONS` is derived from it, so the
+> drift cannot be expressed. `precision` and `recall` remain two separate functions
+> rather than one parameterised helper, deliberately: a shared helper taking
+> `(group_key, hit_key)` would let a future edit transpose two gated metrics whose
+> real floors differ (0.70 versus 0.85), so the swap would not fail loudly. Read
+> `src/onus/metrics.py` for the authoritative version.
+
 - [ ] **Step 1: Write the failing tests**
 
 `tests/test_metrics.py`:
@@ -3137,6 +3151,16 @@ git commit -m "feat: aggregations that refuse an empty denominator"
 **Files:**
 - Create: `src/onus/config.py`
 - Test: `tests/test_config.py`
+
+> **Amended during execution.** Two corrections found by the implementer, both
+> reported rather than papered over. The gate error message read `"... 'floor' or
+> 'zero_tolerance: true'"` while the test asserted `"exactly one of 'floor' or
+> 'zero_tolerance'"` — the quote fell in a different place in each, so the
+> `pytest.raises(match=...)` could never align. The message was fixed, not the test.
+> And this task ships **14** tests, not the 15 stated earlier. A test was also added
+> for a non-deterministic grader used *only* as a `positive_control`: the
+> implementation always walked both the gated metric and its control, but nothing
+> exercised the control path.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -3478,7 +3502,7 @@ def _parse_gates(raw: Any, metrics: Mapping[str, MetricSpec]) -> tuple[GateSpec,
         zero_tolerance = bool(body.get("zero_tolerance", False))
         if (floor is None) == (not zero_tolerance):
             raise OnusConfigError(
-                f"gate {name!r} needs exactly one of 'floor' or 'zero_tolerance: true'"
+                f"gate {name!r} needs exactly one of 'floor' or 'zero_tolerance' (set to true)"
             )
         if floor is not None:
             try:
@@ -3557,7 +3581,7 @@ def load_config(path: str | Path) -> Config:
 - [ ] **Step 4: Run to verify it passes**
 
 Run: `uv run pytest tests/test_config.py -v`
-Expected: PASS, 15 tests
+Expected: PASS, 15 tests (14 from this step plus the positive-control determinism test added in review)
 
 - [ ] **Step 5: Commit**
 
