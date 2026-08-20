@@ -1,0 +1,185 @@
+"""onus.yaml parsing and validation.
+
+This module is where the three invariants are enforced. All three fail at load
+time, before any grading runs, because a harness that discovers its own
+misconfiguration halfway through a run has already wasted the engineer's trust.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
+
+from onus.files import read_yaml
+from onus.metrics import AGGREGATIONS
+from onus.registry import build_grader
+from onus.types import Grader, OnusConfigError
+
+_NEEDS_POSITIVE = ("precision", "recall")
+
+
+@dataclass(frozen=True)
+class MetricSpec:
+    name: str
+    source: str
+    aggregate: str
+    positive: str | None = None
+
+
+@dataclass(frozen=True)
+class GateSpec:
+    metric: str
+    floor: float | None = None
+    zero_tolerance: bool = False
+    positive_control: str | None = None
+
+
+@dataclass(frozen=True)
+class Config:
+    loader: str
+    loader_args: Mapping[str, Any]
+    graders: Mapping[str, Grader]
+    metrics: tuple[MetricSpec, ...]
+    gates: tuple[GateSpec, ...]
+
+
+def _require_mapping(raw: Any, where: str) -> Mapping[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise OnusConfigError(f"{where} must be a mapping, got {type(raw).__name__}")
+    return raw
+
+
+def _parse_graders(raw: Any) -> dict[str, Grader]:
+    if not isinstance(raw, list) or not raw:
+        raise OnusConfigError("'graders' must be a non-empty list")
+    graders: dict[str, Grader] = {}
+    for i, entry in enumerate(raw):
+        if isinstance(entry, str):
+            entry = {"grader": entry, "name": entry}
+        entry = _require_mapping(entry, f"graders[{i}]")
+        label = entry.get("name") or entry.get("grader")
+        if not isinstance(label, str) or not label:
+            raise OnusConfigError(f"graders[{i}] needs a 'name' or 'grader'")
+        if label in graders:
+            raise OnusConfigError(f"duplicate grader label {label!r}")
+        spec = dict(entry)
+        spec.setdefault("grader", label)
+        graders[label] = build_grader(spec)
+    return graders
+
+
+def _parse_metrics(raw: Any, graders: Mapping[str, Grader]) -> tuple[MetricSpec, ...]:
+    raw = _require_mapping(raw, "'metrics'")
+    if not raw:
+        raise OnusConfigError("'metrics' must not be empty")
+    out: list[MetricSpec] = []
+    for name, body in raw.items():
+        body = _require_mapping(body, f"metric {name!r}")
+        source = body.get("from")
+        if source not in graders:
+            raise OnusConfigError(
+                f"metric {name!r} reads from unknown grader {source!r}; "
+                f"configured graders: {sorted(graders)}"
+            )
+        aggregation = body.get("aggregate")
+        if aggregation not in AGGREGATIONS:
+            raise OnusConfigError(
+                f"metric {name!r} has unknown aggregate {aggregation!r}; expected one of {AGGREGATIONS}"
+            )
+        positive = body.get("positive")
+        if aggregation in _NEEDS_POSITIVE and not positive:
+            raise OnusConfigError(
+                f"metric {name!r} uses {aggregation!r} and so requires a 'positive' class"
+            )
+        out.append(MetricSpec(name=name, source=source, aggregate=aggregation, positive=positive))
+    return tuple(out)
+
+
+def _parse_gates(raw: Any, metrics: Mapping[str, MetricSpec]) -> tuple[GateSpec, ...]:
+    raw = _require_mapping(raw or {}, "'gates'")
+    out: list[GateSpec] = []
+    for name, body in raw.items():
+        body = _require_mapping(body, f"gate {name!r}")
+        if name not in metrics:
+            raise OnusConfigError(
+                f"gate {name!r} names no configured metric; configured: {sorted(metrics)}"
+            )
+        floor = body.get("floor")
+        zero_tolerance = bool(body.get("zero_tolerance", False))
+        if (floor is None) == (not zero_tolerance):
+            raise OnusConfigError(
+                f"gate {name!r} needs exactly one of 'floor' or 'zero_tolerance' (set to true)"
+            )
+        if floor is not None:
+            try:
+                floor = float(floor)
+            except (TypeError, ValueError) as exc:
+                # A bare ValueError would escape the command line's OnusError handler.
+                raise OnusConfigError(
+                    f"gate {name!r}: floor {floor!r} is not a number"
+                ) from exc
+        control = body.get("positive_control")
+        if zero_tolerance:
+            # Invariant 3.1 — a gate that can pass by doing nothing is not a gate.
+            if not control:
+                raise OnusConfigError(
+                    f"zero-tolerance gate {name!r} must name a 'positive_control' metric "
+                    "proving the check was live; a count of zero is otherwise "
+                    "indistinguishable from a check that never ran"
+                )
+            if control == name:
+                raise OnusConfigError(f"gate {name!r} cannot be its own positive_control")
+            if control not in metrics:
+                raise OnusConfigError(
+                    f"gate {name!r}: positive_control {control!r} names no configured metric"
+                )
+        elif control:
+            # Silently ignoring it would leave the author believing they had a
+            # control. Only a zero-tolerance gate can pass by doing nothing, so
+            # only a zero-tolerance gate has anything for a control to prove.
+            raise OnusConfigError(
+                f"gate {name!r} sets 'positive_control' but is not a zero-tolerance gate; "
+                "a floor gate cannot pass vacuously, so a control would prove nothing"
+            )
+        out.append(
+            GateSpec(
+                metric=name,
+                floor=floor,
+                zero_tolerance=zero_tolerance,
+                positive_control=control,
+            )
+        )
+    return tuple(out)
+
+
+def _check_determinism(
+    gates: tuple[GateSpec, ...], metrics: Mapping[str, MetricSpec], graders: Mapping[str, Grader]
+) -> None:
+    """Invariant 3.2 — only a deterministic grader may hold a blocking gate."""
+    for gate in gates:
+        for metric_name in filter(None, (gate.metric, gate.positive_control)):
+            grader = graders[metrics[metric_name].source]
+            if not grader.deterministic:
+                raise OnusConfigError(
+                    f"gate {gate.metric!r} depends on metric {metric_name!r}, whose "
+                    f"grader {grader.name!r} is not deterministic. Non-deterministic "
+                    "graders may be reported but never gated: a build that fails for a "
+                    "reason it cannot reproduce stops being believed."
+                )
+
+
+def load_config(path: str | Path) -> Config:
+    raw = _require_mapping(read_yaml(path, "config"), f"{path}")
+    loader = raw.get("loader")
+    if not isinstance(loader, str) or not loader:
+        raise OnusConfigError("'loader' must be a registered loader name")
+    loader_args = dict(_require_mapping(raw.get("loader_args", {}), "'loader_args'"))
+    graders = _parse_graders(raw.get("graders"))
+    metrics = _parse_metrics(raw.get("metrics"), graders)
+    by_name = {m.name: m for m in metrics}
+    gates = _parse_gates(raw.get("gates"), by_name)
+    _check_determinism(gates, by_name, graders)
+    return Config(
+        loader=loader, loader_args=loader_args, graders=graders, metrics=metrics, gates=gates
+    )
