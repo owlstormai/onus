@@ -1,5 +1,6 @@
 import argparse
 import json
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
@@ -7,7 +8,7 @@ from typing import ClassVar
 import pytest
 
 from onus import registry as onus_registry
-from onus.cli import _run_badges, main
+from onus.cli import _resolve_answer_fn, _run_badges, main
 from onus.types import Item, Observation, OnusConfigError, Verdict
 
 FIXTURES = Path("tests/fixtures")
@@ -128,6 +129,30 @@ def test_explain_prints_one_item_with_its_reasons(tmp_path, capsys):
     assert "enc-policy" in out
 
 
+def test_explain_short_circuits_on_a_crashed_item(tmp_path, capsys):
+    """explain must mirror grade's short-circuit on a recorded `error`.
+
+    Before this fix, explain re-ran every grader against a row holding only
+    item_id and error, and the first grader to read a missing observation key
+    raised Unevaluable — reporting a phantom "missing key" integration bug and
+    exiting 2, on exactly the item most likely to have caused a red build.
+    """
+    trace = tmp_path / "t.jsonl"
+    trace.write_text(
+        '{"item_id": "G-001", "error": "TimeoutError: upstream retriever did not respond in 30s"}\n'
+    )
+    code = main([
+        "explain", "G-001",
+        "--config", str(FIXTURES / "onus.yaml"),
+        "--trace", str(trace),
+    ])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "G-001" in out
+    assert "TimeoutError" in out
+    assert "no grader ran" in out.lower()
+
+
 def test_explain_unknown_item_exits_two(tmp_path, capsys):
     code = main([
         "explain", "NOPE",
@@ -163,6 +188,38 @@ def test_run_drives_the_system_then_grades_it(tmp_path):
     assert code == 0
     assert trace.exists()
     assert json.loads((tmp_path / "results.json").read_text())["metrics"]["recall_at_5"] == 1.0
+
+
+# --- Fix 5: --answer-fn must import from the working directory, not just ----
+# --- from whatever pytest happened to already put on sys.path ---------------
+
+
+def test_resolve_answer_fn_imports_from_the_working_directory(tmp_path, monkeypatch):
+    """Eval harnesses live in the repo under test (evals/answer.py), not in an
+
+    installed package. In-process, pytest already put its rootdir on sys.path,
+    which is exactly why the test suite could not catch this bug before: it
+    masked the same failure a real `onus run` hits from a plain shell. This
+    test reproduces the real failure by pointing the working directory at a
+    tmp_path that was never added to sys.path.
+    """
+    module_dir = tmp_path / "evals_fix5"
+    module_dir.mkdir()
+    (module_dir / "__init__.py").write_text("")
+    (module_dir / "answer.py").write_text(
+        "from onus.drive import AnswerRecord\n"
+        "def answer(item):\n    return AnswerRecord(answer_text='ok')\n"
+    )
+    monkeypatch.chdir(tmp_path)
+    assert str(tmp_path) not in sys.path
+    original_path = list(sys.path)
+    try:
+        fn = _resolve_answer_fn("evals_fix5.answer:answer")
+        assert callable(fn)
+    finally:
+        sys.path[:] = original_path
+        sys.modules.pop("evals_fix5", None)
+        sys.modules.pop("evals_fix5.answer", None)
 
 
 def test_run_rejects_a_malformed_answer_fn_path(tmp_path):

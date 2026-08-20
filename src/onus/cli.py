@@ -50,6 +50,14 @@ def _resolve_answer_fn(path: str) -> AnswerFn:
         raise OnusConfigError(
             f"--answer-fn {path!r} must be 'module:callable', e.g. 'medsec.evals:answer'"
         )
+    # Eval harnesses live in the repo under test (e.g. `evals/answer.py`), not in
+    # an installed package, so plain `import_module` fails from a fresh
+    # interpreter with no PYTHONPATH set. Put the working directory on sys.path
+    # first, the same fix pytest's rootdir insertion and gunicorn's
+    # chdir-then-import already rely on for the identical problem.
+    cwd = str(Path.cwd())
+    if cwd not in sys.path:
+        sys.path.insert(0, cwd)
     module_name, _, attr = path.partition(":")
     try:
         module = importlib.import_module(module_name)
@@ -137,6 +145,17 @@ def _run_explain(args: argparse.Namespace) -> int:
     item = items[args.item_id]
     print(f"item {item.id}  tags={list(item.tags)}")
     print(f"  expect: {json.dumps(dict(item.expect), sort_keys=True)}")
+    recorded_error = obs.data.get("error")
+    if recorded_error:
+        # Mirror grade's short-circuit (see grade.grade): a crashed pipeline's
+        # trace line holds only item_id and error, none of the keys any grader
+        # reads. Running graders against it anyway raises Unevaluable on the
+        # first missing key and reports a phantom integration bug — on exactly
+        # the item most likely to have caused the red build. Explaining a crash
+        # is not judging one, so report it and stop.
+        print(f"  error: {recorded_error}")
+        print("  no grader ran: the trace recorded a system error for this item")
+        return EXIT_OK
     for label, grader in config.graders.items():
         verdict = grader(item, obs)
         score = "skip" if verdict.score is None else f"{verdict.score:.3f}"
