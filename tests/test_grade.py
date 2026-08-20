@@ -2,7 +2,7 @@ import pytest
 
 import onus.graders  # noqa: F401
 from onus.config import Config, GateSpec, MetricSpec
-from onus.grade import grade, load_trace
+from onus.grade import GradeReport, grade, load_trace
 from onus.graders.retrieval import RecallAtK
 from onus.types import Item, Unevaluable
 
@@ -173,3 +173,14 @@ def test_grade_records_a_pipeline_error_as_a_failure_not_a_crash(tmp_path):
     report = grade(_config(), items, obs)
     assert report.metrics["recall_at_5"] == 0.0
     assert "TimeoutError" in report.verdicts[0].detail
+
+
+def test_grade_report_rejects_disagreeing_metrics_and_reasons():
+    """A metric is undefined iff its value is None. Drift must not be constructible."""
+    with pytest.raises(ValueError, match="must match the undefined reasons"):
+        GradeReport(metrics={"m": None}, gate_failures=(), verdicts=(), counts={})
+    with pytest.raises(ValueError, match="must match the undefined reasons"):
+        GradeReport(
+            metrics={"m": 1.0}, gate_failures=(), verdicts=(), counts={},
+            undefined={"m": "why"},
+        )

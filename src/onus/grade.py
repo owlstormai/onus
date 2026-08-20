@@ -28,6 +28,17 @@ class GradeReport:
     errors: tuple[str, ...] = field(default_factory=tuple)
     undefined: Mapping[str, str] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        # Two structures, one fact: a metric is undefined iff its value is None. The
+        # AGGREGATIONS drift fixed earlier in this codebase was the same shape of bug,
+        # so make disagreement impossible to construct rather than merely unlikely.
+        none_valued = {name for name, value in self.metrics.items() if value is None}
+        if none_valued != set(self.undefined):
+            raise ValueError(
+                f"metrics with no value {sorted(none_valued)} must match the undefined "
+                f"reasons {sorted(self.undefined)}"
+            )
+
     @property
     def passed(self) -> bool:
         return not self.gate_failures
@@ -140,6 +151,8 @@ def grade(
         if gate.zero_tolerance:
             if value != 0.0:
                 failures.append(f"{gate.metric}: {value:g} is not zero (zero-tolerance gate)")
+            # config.py already guarantees the control was declared and names a
+            # deterministic, configured metric. This is where we verify it actually held.
             control = metrics[gate.positive_control]
             if control is None:
                 failures.append(

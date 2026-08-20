@@ -20,7 +20,11 @@ from onus.types import EmptyMetric, OnusConfigError, Verdict
 
 def _scored(metric: str, verdicts: Sequence[Verdict]) -> list[Verdict]:
     if not verdicts:
-        raise EmptyMetric(metric, "no verdicts were produced for its grader")
+        raise EmptyMetric(
+            metric,
+            "no verdicts were produced for its grader; either the golden set is empty "
+            "or a --only tag filter excluded every item",
+        )
     scored = [v for v in verdicts if not v.skipped]
     if not scored:
         raise EmptyMetric(metric, f"every verdict was skipped across {len(verdicts)} items")
@@ -47,7 +51,12 @@ def _sum(metric: str, verdicts: Sequence[Verdict], positive: str | None) -> floa
     """
     valued = [v.value for v in verdicts if v.value is not None]
     if not valued:
-        raise EmptyMetric(metric, "no verdict carried a value to sum")
+        raise EmptyMetric(
+            metric,
+            "no verdict carried a value to sum"
+            f" (grader produced {len(verdicts)} verdicts, none with a value — check the "
+            "metric reads a grader that records one)",
+        )
     return float(sum(valued))
 
 

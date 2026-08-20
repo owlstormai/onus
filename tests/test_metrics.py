@@ -86,17 +86,15 @@ def test_registered_aggregation_names():
     assert set(AGGREGATIONS) == {"mean", "rate", "precision", "recall", "sum"}
 
 
-def test_every_declared_aggregation_has_an_implementation():
-    """AGGREGATIONS is derived from the dispatch table, so drift cannot be expressed.
+def test_every_declared_aggregation_dispatches():
+    """AGGREGATIONS is derived, so the risk is a name that dispatches to nothing usable.
 
-    A name in the tuple with no implementation would pass the config layer's
-    membership check and then fall through to whichever branch was last, returning a
-    number computed as the wrong metric.
+    Driving each one proves the table is wired, which comparing it to itself did not.
     """
-    from onus.metrics import _AGGREGATORS
-
-    assert set(AGGREGATIONS) == set(_AGGREGATORS)
-    assert all(callable(fn) for fn in _AGGREGATORS.values())
+    verdicts = [_v(1.0, predicted="a", expected="a", value=2.0)]
+    for name in AGGREGATIONS:
+        result = aggregate("m", name, verdicts, positive="a")
+        assert isinstance(result, float), f"{name} did not return a float"
 
 
 def test_recall_can_collapse_to_zero_without_being_empty():

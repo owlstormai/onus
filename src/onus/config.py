@@ -60,7 +60,7 @@ def _parse_graders(raw: Any) -> dict[str, Grader]:
         entry = _require_mapping(entry, f"graders[{i}]")
         label = entry.get("name") or entry.get("grader")
         if not isinstance(label, str) or not label:
-            raise OnusConfigError(f"graders[{i}] needs a 'name' or 'grader'")
+            raise OnusConfigError(f"graders[{i}] needs a 'name' or 'grader': {dict(entry)!r}")
         if label in graders:
             raise OnusConfigError(f"duplicate grader label {label!r}")
         spec = dict(entry)
@@ -122,6 +122,7 @@ def _parse_gates(raw: Any, metrics: Mapping[str, MetricSpec]) -> tuple[GateSpec,
         control = body.get("positive_control")
         if zero_tolerance:
             # Invariant 3.1 — a gate that can pass by doing nothing is not a gate.
+            # grade.py enforces at run time that this control actually reads 1.0.
             if not control:
                 raise OnusConfigError(
                     f"zero-tolerance gate {name!r} must name a 'positive_control' metric "
