@@ -4,6 +4,7 @@ import onus.graders  # noqa: F401
 from onus.config import Config, GateSpec, MetricSpec
 from onus.grade import GradeReport, grade, load_trace
 from onus.graders.retrieval import RecallAtK
+from onus.loaders import load_yaml_items
 from onus.types import Item, Unevaluable
 
 
@@ -184,3 +185,50 @@ def test_grade_report_rejects_disagreeing_metrics_and_reasons():
             metrics={"m": 1.0}, gate_failures=(), verdicts=(), counts={},
             undefined={"m": "why"},
         )
+
+
+def test_config_and_grade_agree_end_to_end_on_a_tainted_zero_tolerance_count(tmp_path):
+    """The seam, exercised through load_config rather than a hand-built Config.
+
+    Also the regression test for a real bug: a zero-tolerance `sum` silently excluded
+    an errored item, reporting a clean count for a run that was never fully measured.
+    """
+    import onus.graders  # noqa: F401  - registers the shipped graders
+    from onus.config import load_config
+
+    (tmp_path / "items.yaml").write_text(
+        "items:\n  - id: a\n    expect: {}\n  - id: b\n    expect: {}\n"
+    )
+    (tmp_path / "onus.yaml").write_text(
+        f"""
+loader: yaml
+loader_args: {{path: {tmp_path / "items.yaml"}}}
+graders:
+  - name: leaks
+    grader: zero_tolerance_count
+    label: foreign_leaks
+  - name: control
+    grader: zero_tolerance_count
+    label: canary_ok
+    expect_zero: false
+metrics:
+  isolation_leaks: {{from: leaks, aggregate: sum}}
+  canary_control_rate: {{from: control, aggregate: rate}}
+gates:
+  isolation_leaks:
+    zero_tolerance: true
+    positive_control: canary_control_rate
+"""
+    )
+    trace = tmp_path / "t.jsonl"
+    trace.write_text(
+        '{"item_id": "a", "error": "pipeline raised TimeoutError"}\n'
+        '{"item_id": "b", "labels": {"foreign_leaks": 0, "canary_ok": true}}\n'
+    )
+    config = load_config(tmp_path / "onus.yaml")
+    report = grade(config, list(load_yaml_items(tmp_path / "items.yaml")), load_trace(trace))
+
+    assert report.metrics["isolation_leaks"] is None, "a count with an unmeasured item is not 0"
+    assert "recorded a system error" in report.undefined["isolation_leaks"]
+    assert report.passed is False
+    assert any("isolation_leaks" in f for f in report.gate_failures)
