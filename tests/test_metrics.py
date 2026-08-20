@@ -84,3 +84,16 @@ def test_unknown_aggregation_is_a_config_error():
 
 def test_registered_aggregation_names():
     assert set(AGGREGATIONS) == {"mean", "rate", "precision", "recall", "sum"}
+
+
+def test_every_declared_aggregation_has_an_implementation():
+    """AGGREGATIONS is derived from the dispatch table, so drift cannot be expressed.
+
+    A name in the tuple with no implementation would pass the config layer's
+    membership check and then fall through to whichever branch was last, returning a
+    number computed as the wrong metric.
+    """
+    from onus.metrics import _AGGREGATORS
+
+    assert set(AGGREGATIONS) == set(_AGGREGATORS)
+    assert all(callable(fn) for fn in _AGGREGATORS.values())
