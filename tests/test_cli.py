@@ -338,3 +338,87 @@ def test_badges_command_exits_two_on_missing_metrics_key(tmp_path):
         "--out", str(tmp_path / "out"),
     ])
     assert code == 2
+
+
+# --- drop gates: --baseline / --no-baseline end-to-end through main() -------
+
+
+def _drop_args(tmp_path, trace, *extra):
+    return [
+        "grade",
+        "--config", str(FIXTURES / "onus_drop.yaml"),
+        "--trace", str(trace),
+        "--out", str(tmp_path),
+        *extra,
+    ]
+
+
+def test_grade_exits_two_when_a_drop_gate_has_no_baseline_flag_at_all(tmp_path, capsys):
+    """Case 1, through load_config and the real command line: a config with a
+    `drop` gate but no --baseline/--no-baseline is a configuration error, not a
+    vacuous pass."""
+    code = main(_drop_args(tmp_path, FIXTURES / "trace.jsonl"))
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "recall_at_5" in err
+    assert "--baseline" in err
+
+
+def test_grade_passes_a_drop_gate_against_a_recorded_baseline(tmp_path):
+    code = main(_drop_args(
+        tmp_path, FIXTURES / "trace.jsonl", "--baseline", str(FIXTURES / "history.jsonl"),
+    ))
+    assert code == 0
+    results = json.loads((tmp_path / "results.json").read_text())
+    assert results["baseline"]["recall_at_5"] == 0.95
+
+
+def test_grade_fails_a_drop_gate_when_the_metric_regressed(tmp_path):
+    bad_trace = tmp_path / "bad.jsonl"
+    bad_trace.write_text(
+        '{"item_id": "G-001", "retrieved_ids": [], "route": "auto_answered"}\n'
+        '{"item_id": "G-002", "retrieved_ids": [], "route": "abstained"}\n'
+    )
+    code = main(_drop_args(
+        tmp_path, bad_trace, "--baseline", str(FIXTURES / "history.jsonl"),
+    ))
+    assert code == 1
+    text = (tmp_path / "summary.md").read_text()
+    assert "below the baseline" in text
+
+
+def test_grade_no_baseline_flag_reports_no_baseline_and_still_passes(tmp_path):
+    code = main(_drop_args(tmp_path, FIXTURES / "trace.jsonl", "--no-baseline"))
+    assert code == 0
+    text = (tmp_path / "summary.md").read_text()
+    assert "no baseline" in text.lower()
+    assert "with reservations" in text
+
+
+def test_grade_baseline_flag_on_a_missing_file_exits_two(tmp_path):
+    code = main(_drop_args(
+        tmp_path, FIXTURES / "trace.jsonl", "--baseline", str(tmp_path / "nope.jsonl"),
+    ))
+    assert code == 2
+
+
+def test_baseline_and_no_baseline_are_mutually_exclusive(tmp_path):
+    with pytest.raises(SystemExit) as excinfo:
+        main(_drop_args(
+            tmp_path, FIXTURES / "trace.jsonl",
+            "--baseline", str(FIXTURES / "history.jsonl"), "--no-baseline",
+        ))
+    assert excinfo.value.code == 2
+
+
+def test_run_command_accepts_the_baseline_flag_too(tmp_path):
+    trace = tmp_path / "onus-trace.jsonl"
+    code = main([
+        "run",
+        "--config", str(FIXTURES / "onus_drop.yaml"),
+        "--answer-fn", "tests.fixtures.fake_system:answer",
+        "--trace", str(trace),
+        "--out", str(tmp_path),
+        "--baseline", str(FIXTURES / "history.jsonl"),
+    ])
+    assert code == 0

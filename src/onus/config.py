@@ -7,6 +7,7 @@ misconfiguration halfway through a run has already wasted the engineer's trust.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -18,7 +19,7 @@ from onus.types import Grader, OnusConfigError
 
 _NEEDS_POSITIVE = ("precision", "recall")
 _METRIC_KEYS = {"from", "aggregate", "positive"}
-_GATE_KEYS = {"floor", "zero_tolerance", "positive_control"}
+_GATE_KEYS = {"floor", "zero_tolerance", "positive_control", "drop"}
 _TOP_LEVEL_KEYS = {"loader", "loader_args", "graders", "metrics", "gates"}
 
 
@@ -46,6 +47,7 @@ class GateSpec:
     floor: float | None = None
     zero_tolerance: bool = False
     positive_control: str | None = None
+    drop: float | None = None
 
 
 @dataclass(frozen=True)
@@ -74,6 +76,18 @@ class Config:
         return frozenset(
             by_name[name].source for name in gated_metrics if name in by_name
         )
+
+    @property
+    def drop_gate_metrics(self) -> tuple[str, ...]:
+        """Metric names carrying a `drop` gate, in declaration order.
+
+        A `drop` gate asks a question about history — "did this get worse than
+        before" — that an invocation with no baseline cannot answer. This is
+        what names the gates in that error (see grade.grade's case-1 check),
+        so the answer lives on Config rather than being recomputed at the call
+        site.
+        """
+        return tuple(g.metric for g in self.gates if g.drop is not None)
 
 
 def _require_mapping(raw: Any, where: str) -> Mapping[str, Any]:
@@ -150,9 +164,11 @@ def _parse_gates(raw: Any, metrics: Mapping[str, MetricSpec]) -> tuple[GateSpec,
             )
         floor = body.get("floor")
         zero_tolerance = bool(body.get("zero_tolerance", False))
-        if (floor is None) == (not zero_tolerance):
+        drop = body.get("drop")
+        kinds_set = sum([floor is not None, zero_tolerance, drop is not None])
+        if kinds_set != 1:
             raise OnusConfigError(
-                f"gate {name!r} needs exactly one of 'floor' or 'zero_tolerance' (set to true)"
+                f"gate {name!r} needs exactly one of 'floor', 'zero_tolerance', or 'drop'"
             )
         if floor is not None:
             try:
@@ -162,6 +178,30 @@ def _parse_gates(raw: Any, metrics: Mapping[str, MetricSpec]) -> tuple[GateSpec,
                 raise OnusConfigError(
                     f"gate {name!r}: floor {floor!r} is not a number"
                 ) from exc
+        if drop is not None:
+            try:
+                drop = float(drop)
+            except (TypeError, ValueError) as exc:
+                raise OnusConfigError(
+                    f"gate {name!r}: drop {drop!r} is not a number"
+                ) from exc
+            if not math.isfinite(drop):
+                # YAML 1.1 parses `.nan`/`.inf` as real floats, not a ValueError, so
+                # the float() guard above never catches this. A NaN drop is a worse
+                # version of the negative case below: `value < baseline - nan` is
+                # `False` for every value, so the gate could never fail regardless
+                # of how far the metric collapsed. Caught by testing this directly.
+                raise OnusConfigError(
+                    f"gate {name!r}: drop {drop!r} is not a finite number"
+                )
+            if drop < 0:
+                # A negative allowance would silently never fire: a metric can only
+                # ever be an infinite amount above its baseline, never below by a
+                # negative number, so `< baseline - (-x)` never triggers.
+                raise OnusConfigError(
+                    f"gate {name!r}: drop {drop!r} is negative; a negative allowance "
+                    "would never fire"
+                )
         control = body.get("positive_control")
         if zero_tolerance:
             # Invariant 3.1 — a gate that can pass by doing nothing is not a gate.
@@ -184,7 +224,8 @@ def _parse_gates(raw: Any, metrics: Mapping[str, MetricSpec]) -> tuple[GateSpec,
             # only a zero-tolerance gate has anything for a control to prove.
             raise OnusConfigError(
                 f"gate {name!r} sets 'positive_control' but is not a zero-tolerance gate; "
-                "a floor gate cannot pass vacuously, so a control would prove nothing"
+                "a non-zero-tolerance gate cannot pass vacuously, so a control would "
+                "prove nothing"
             )
         out.append(
             GateSpec(
@@ -192,6 +233,7 @@ def _parse_gates(raw: Any, metrics: Mapping[str, MetricSpec]) -> tuple[GateSpec,
                 floor=floor,
                 zero_tolerance=zero_tolerance,
                 positive_control=control,
+                drop=drop,
             )
         )
     return tuple(out)

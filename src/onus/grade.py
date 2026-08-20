@@ -28,6 +28,16 @@ class GradeReport:
     n_items: int = 0
     errors: tuple[str, ...] = field(default_factory=tuple)
     undefined: Mapping[str, str] = field(default_factory=dict)
+    # The baseline value a `drop` gate actually compared against, keyed by metric
+    # name — populated only when one was found. The report layer shows this
+    # (and the delta it implies) rather than re-deriving it from a second read
+    # of history.jsonl.
+    baseline: Mapping[str, float] = field(default_factory=dict)
+    # Metric names carrying a `drop` gate for which no baseline value was found —
+    # a genuine first run, a newly added metric, or an explicit --no-baseline.
+    # The gate cannot fail in this state, but that must stay visible rather than
+    # look identical to an ordinary pass.
+    no_baseline_gates: tuple[str, ...] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
         # Two structures, one fact: a metric is undefined iff its value is None. The
@@ -38,6 +48,15 @@ class GradeReport:
             raise ValueError(
                 f"metrics with no value {sorted(none_valued)} must match the undefined "
                 f"reasons {sorted(self.undefined)}"
+            )
+        # A metric cannot simultaneously have a known baseline value and be
+        # reported as having none — the same shape of drift the check above
+        # guards against, one level up.
+        overlap = set(self.baseline) & set(self.no_baseline_gates)
+        if overlap:
+            raise ValueError(
+                f"metrics {sorted(overlap)} cannot both have a baseline value and be "
+                "listed among no_baseline_gates"
             )
 
     @property
@@ -87,9 +106,23 @@ def grade(
     observations: Mapping[str, Observation],
     only: tuple[str, ...] | None = None,
     limit: int | None = None,
+    baseline: Mapping[str, float] | None = None,
 ) -> GradeReport:
     if limit is not None and limit < 1:
         raise OnusConfigError(f"--limit must be at least 1, got {limit}")
+    drop_metrics = config.drop_gate_metrics
+    if drop_metrics and baseline is None:
+        # A `drop` gate asks "did this get worse than before" -- a question about
+        # history. An invocation that supplies no baseline at all cannot answer
+        # it, and letting the gate pass anyway would be exactly the vacuous green
+        # this library exists to prevent. --no-baseline (an explicit, empty
+        # mapping) is the deliberate way to say "there is no history yet"; simply
+        # omitting --baseline is a configuration error, not that acknowledgement.
+        raise OnusConfigError(
+            f"gate(s) {', '.join(drop_metrics)} use 'drop' but no baseline was given; "
+            "pass --baseline PATH to compare against history.jsonl, or --no-baseline "
+            "to acknowledge there is none yet"
+        )
     items = list(items)
     selected = _select(items, only, limit)
     if not selected:
@@ -179,12 +212,15 @@ def grade(
             undefined[spec.name] = exc.reason
 
     failures: list[str] = []
+    baseline_used: dict[str, float] = {}
+    no_baseline: list[str] = []
     for gate in config.gates:
         value = metrics[gate.metric]
         if value is None:
             # A gate over an undefined metric fails. It is not satisfied, and
             # treating "no data" as a pass is exactly the vacuous green this
-            # library exists to prevent.
+            # library exists to prevent. This applies to a `drop` gate exactly as
+            # it does to the other two kinds.
             failures.append(f"{gate.metric}: undefined — {undefined[gate.metric]}")
             continue
         if gate.zero_tolerance:
@@ -205,8 +241,29 @@ def grade(
                     f"{control:.3f}, not 1.000 — the check did not run cleanly, so a "
                     "zero count proves nothing"
                 )
-        elif value < gate.floor:
-            failures.append(f"{gate.metric}: {value:.3f} below floor {gate.floor:.3f}")
+        elif gate.floor is not None:
+            if value < gate.floor:
+                failures.append(f"{gate.metric}: {value:.3f} below floor {gate.floor:.3f}")
+        else:
+            # gate.drop is not None: config.py guarantees exactly one of the three
+            # kinds is set, so reaching here means this is a drop gate. The guard
+            # above already raised if any drop gate exists and baseline is None.
+            base_value = baseline.get(gate.metric)
+            if base_value is None:
+                # A genuine first run, a newly added metric, or an explicit
+                # --no-baseline: there is nothing to regress against, so the gate
+                # cannot fail -- but this must stay visible, never look like an
+                # ordinary pass (see GradeReport.no_baseline_gates).
+                no_baseline.append(gate.metric)
+            else:
+                baseline_used[gate.metric] = base_value
+                allowed_floor = base_value - gate.drop
+                if value < allowed_floor:
+                    delta = base_value - value
+                    failures.append(
+                        f"{gate.metric}: {value:.3f} is {delta:.3f} below the baseline "
+                        f"{base_value:.3f} (max allowed drop {gate.drop:.3f})"
+                    )
 
     counts = {
         label: {
@@ -225,4 +282,6 @@ def grade(
         n_items=len(selected),
         errors=tuple(errors),
         undefined=undefined,
+        baseline=baseline_used,
+        no_baseline_gates=tuple(no_baseline),
     )

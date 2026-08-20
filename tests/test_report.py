@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from onus.config import Config, GateSpec, MetricSpec
 from onus.grade import GradeReport
 from onus.report import (
@@ -8,9 +10,10 @@ from onus.report import (
     append_history,
     badge_payload,
     gate_badge_payload,
+    read_baseline,
     write_all,
 )
-from onus.types import Verdict
+from onus.types import OnusConfigError, Verdict
 
 
 def _config():
@@ -375,3 +378,168 @@ def test_write_all_uses_utf8_encoding_for_every_write(tmp_path, monkeypatch):
     ]
     assert append_opens, "expected append_history to open history.jsonl in append mode"
     assert all(kwargs.get("encoding") == "utf-8" for _, kwargs in append_opens)
+
+
+# --- drop gates: reading a baseline back out of history.jsonl, and showing it -
+
+
+def _write_history(tmp_path, rows):
+    path = tmp_path / "history.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    return path
+
+
+def test_read_baseline_returns_the_last_recorded_value_per_metric(tmp_path):
+    path = _write_history(
+        tmp_path,
+        [{"metrics": {"recall_at_5": 0.80}}, {"metrics": {"recall_at_5": 0.87}}],
+    )
+    assert read_baseline(path) == {"recall_at_5": 0.87}
+
+
+def test_read_baseline_skips_a_null_and_uses_the_earlier_defined_value(tmp_path):
+    """A metric can be undefined in the most recent run and defined earlier --
+    comparing a drop gate against 'undefined' would be meaningless."""
+    path = _write_history(
+        tmp_path,
+        [{"metrics": {"recall_at_5": 0.80}}, {"metrics": {"recall_at_5": None}}],
+    )
+    assert read_baseline(path) == {"recall_at_5": 0.80}
+
+
+def test_read_baseline_reads_every_metric_independently(tmp_path):
+    path = _write_history(
+        tmp_path,
+        [
+            {"metrics": {"recall_at_5": 0.80, "route_accuracy": 0.90}},
+            {"metrics": {"recall_at_5": 0.87}},
+        ],
+    )
+    assert read_baseline(path) == {"recall_at_5": 0.87, "route_accuracy": 0.90}
+
+
+def test_read_baseline_tolerates_a_malformed_json_line(tmp_path):
+    path = tmp_path / "history.jsonl"
+    path.write_text('{"metrics": {"recall_at_5": 0.8}}\nnot json\n', encoding="utf-8")
+    with pytest.raises(OnusConfigError, match="not valid JSON"):
+        read_baseline(path)
+
+
+def test_read_baseline_tolerates_a_non_object_line(tmp_path):
+    path = tmp_path / "history.jsonl"
+    path.write_text('[1, 2, 3]\n', encoding="utf-8")
+    with pytest.raises(OnusConfigError, match="not a JSON object"):
+        read_baseline(path)
+
+
+def test_read_baseline_raises_config_error_on_a_missing_file(tmp_path):
+    with pytest.raises(OnusConfigError):
+        read_baseline(tmp_path / "nope.jsonl")
+
+
+def test_read_baseline_rejects_a_non_finite_metric_value(tmp_path):
+    """`json.loads` parses NaN/Infinity by default, so a tampered or buggy
+    history.jsonl could otherwise smuggle in a baseline that makes a drop gate
+    unfailable (value < baseline - drop is False for every value when baseline
+    is NaN). Found by deliberately trying to make a drop gate pass vacuously.
+    """
+    path = tmp_path / "history.jsonl"
+    path.write_text('{"metrics": {"recall_at_5": NaN}}\n', encoding="utf-8")
+    with pytest.raises(OnusConfigError, match="not finite"):
+        read_baseline(path)
+
+
+def test_read_baseline_skips_a_row_with_no_metrics_key(tmp_path):
+    """A partial or hand-edited history line should not sink every metric."""
+    path = tmp_path / "history.jsonl"
+    path.write_text(
+        '{"ran_at": "x"}\n{"metrics": {"recall_at_5": 0.8}}\n', encoding="utf-8"
+    )
+    assert read_baseline(path) == {"recall_at_5": 0.8}
+
+
+def test_summary_shows_baseline_and_delta_for_a_failing_drop_gate(tmp_path):
+    config = Config(
+        loader="yaml",
+        loader_args={},
+        graders={},
+        metrics=(MetricSpec("recall_at_5", "doc_recall", "mean"),),
+        gates=(GateSpec("recall_at_5", drop=0.05),),
+    )
+    report = GradeReport(
+        metrics={"recall_at_5": 0.75},
+        gate_failures=(
+            "recall_at_5: 0.750 is 0.150 below the baseline 0.900 (max allowed drop 0.050)",
+        ),
+        verdicts=(),
+        counts={},
+        n_items=4,
+        baseline={"recall_at_5": 0.90},
+    )
+    write_all(report, config, tmp_path)
+    text = (tmp_path / "summary.md").read_text()
+    assert "0.900" in text
+    assert "-0.150" in text
+    assert "below the baseline" in text
+    results = json.loads((tmp_path / "results.json").read_text())
+    assert results["baseline"]["recall_at_5"] == 0.90
+
+
+def test_summary_marks_a_no_baseline_gate_distinctly_from_a_pass(tmp_path):
+    config = Config(
+        loader="yaml",
+        loader_args={},
+        graders={},
+        metrics=(MetricSpec("recall_at_5", "doc_recall", "mean"),),
+        gates=(GateSpec("recall_at_5", drop=0.05),),
+    )
+    report = GradeReport(
+        metrics={"recall_at_5": 0.95},
+        gate_failures=(),
+        verdicts=(),
+        counts={},
+        n_items=4,
+        no_baseline_gates=("recall_at_5",),
+    )
+    write_all(report, config, tmp_path)
+    text = (tmp_path / "summary.md").read_text()
+    assert "no baseline" in text.lower()
+    assert "**Gates:** all gates passed, with reservations" in text
+    results = json.loads((tmp_path / "results.json").read_text())
+    assert results["no_baseline_gates"] == ["recall_at_5"]
+
+
+def test_gate_badge_payload_for_a_drop_gate_with_no_baseline():
+    gate = GateSpec("recall_at_5", drop=0.05)
+    payload = gate_badge_payload(gate, 0.9, None)
+    assert payload["message"] == "no baseline"
+    assert payload["color"] != "red"
+
+
+def test_gate_badge_payload_for_a_drop_gate_with_a_baseline():
+    gate = GateSpec("recall_at_5", drop=0.05)
+    failing = gate_badge_payload(gate, 0.75, 0.90)  # allowed floor 0.85
+    assert failing["color"] == "red"
+    passing = gate_badge_payload(gate, 0.90, 0.90)
+    assert passing["color"] == "brightgreen"
+
+
+def test_write_badges_handles_a_drop_gate_without_crashing(tmp_path):
+    config = Config(
+        loader="yaml",
+        loader_args={},
+        graders={},
+        metrics=(MetricSpec("recall_at_5", "doc_recall", "mean"),),
+        gates=(GateSpec("recall_at_5", drop=0.05),),
+    )
+    report = GradeReport(
+        metrics={"recall_at_5": 0.75},
+        gate_failures=(),
+        verdicts=(),
+        counts={},
+        n_items=1,
+        baseline={"recall_at_5": 0.90},
+    )
+    write_all(report, config, tmp_path)
+    badge = json.loads((tmp_path / "badges" / "recall_at_5.json").read_text())
+    assert badge["color"] == "red"

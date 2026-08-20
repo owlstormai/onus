@@ -1,3 +1,4 @@
+import json
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -362,3 +363,120 @@ def test_grade_attaches_the_config_label_to_each_verdict(tmp_path):
     assert set(by_label) == {"pii_leaks", "canary"}
     # Both verdicts share the same grader class name; only .label tells them apart.
     assert all(v.grader == "zero_tolerance_count" for v in report.verdicts)
+
+
+# --- drop gates: comparing a metric against a recorded baseline -------------
+
+
+def _drop_config(drop=0.05):
+    return Config(
+        loader="yaml",
+        loader_args={},
+        graders={"doc_recall": RecallAtK(k=5)},
+        metrics=(MetricSpec("recall_at_5", "doc_recall", "mean"),),
+        gates=(GateSpec("recall_at_5", drop=drop),),
+    )
+
+
+def _hit_items_obs(tmp_path, hits):
+    """`hits[n]` is whether item `in` retrieved its one expected document."""
+    items = [Item(id=f"i{n}", expect={"doc_ids": ["x"]}) for n in range(len(hits))]
+    lines = [
+        json.dumps({"item_id": f"i{n}", "retrieved_ids": ["x"] if hit else []}) + "\n"
+        for n, hit in enumerate(hits)
+    ]
+    obs = _obs_map(tmp_path, lines)
+    return items, obs
+
+
+def test_drop_gate_fails_when_the_metric_dropped_more_than_allowed(tmp_path):
+    items, obs = _hit_items_obs(tmp_path, [True, True, True, False])  # mean 0.75
+    report = grade(_drop_config(drop=0.05), items, obs, baseline={"recall_at_5": 0.90})
+    assert report.metrics["recall_at_5"] == 0.75
+    assert report.passed is False
+    assert report.gate_failures == (
+        "recall_at_5: 0.750 is 0.150 below the baseline 0.900 (max allowed drop 0.050)",
+    )
+    assert report.baseline == {"recall_at_5": 0.90}
+
+
+def test_drop_gate_passes_on_an_improvement(tmp_path):
+    items, obs = _hit_items_obs(tmp_path, [True, True, True, True])  # mean 1.0
+    report = grade(_drop_config(drop=0.05), items, obs, baseline={"recall_at_5": 0.90})
+    assert report.passed is True
+    assert report.baseline == {"recall_at_5": 0.90}
+
+
+def test_drop_gate_passes_on_a_drop_within_the_allowance(tmp_path):
+    items, obs = _hit_items_obs(tmp_path, [True, True, True, False])  # mean 0.75
+    # allowed floor = 0.80 - 0.20 = 0.60; 0.75 stays comfortably above it.
+    report = grade(_drop_config(drop=0.20), items, obs, baseline={"recall_at_5": 0.80})
+    assert report.passed is True
+
+
+def test_drop_gate_passes_exactly_at_the_boundary(tmp_path):
+    """'More than' the allowed drop fails; exactly the allowed drop must pass."""
+    items, obs = _hit_items_obs(tmp_path, [True, True, True, False])  # mean 0.75
+    # allowed floor = 0.80 - 0.05 = 0.75, exactly the metric's value.
+    report = grade(_drop_config(drop=0.05), items, obs, baseline={"recall_at_5": 0.80})
+    assert report.metrics["recall_at_5"] == 0.75
+    assert report.passed is True
+    assert report.gate_failures == ()
+
+
+def test_drop_gate_on_an_undefined_metric_fails(tmp_path):
+    """An empty denominator fails a drop gate exactly as it fails floor/zero-tolerance."""
+    items = [Item(id="a", expect={})]  # no doc_ids -> RecallAtK skips -> empty mean
+    obs = _obs_map(tmp_path, ['{"item_id": "a", "retrieved_ids": []}\n'])
+    report = grade(_drop_config(drop=0.05), items, obs, baseline={"recall_at_5": 0.90})
+    assert report.metrics["recall_at_5"] is None
+    assert any(
+        "recall_at_5" in f and "undefined" in f for f in report.gate_failures
+    )
+    assert report.passed is False
+
+
+def test_drop_gate_without_baseline_raises_config_error(tmp_path):
+    """Case 1: a drop gate exists but --baseline (nor --no-baseline) was given.
+
+    This is a configuration error, not a vacuous pass: the config asks a
+    question ("did this regress?") the invocation supplied no way to answer.
+    """
+    items, obs = _hit_items_obs(tmp_path, [True])
+    with pytest.raises(OnusConfigError, match="recall_at_5"):
+        grade(_drop_config(drop=0.05), items, obs)
+
+
+def test_drop_gate_with_baseline_missing_this_metric_reports_no_baseline(tmp_path):
+    """Case 2: --baseline was given, but the metric has no recorded value —
+    a genuine first run or a newly added metric. The gate cannot fail, but it
+    must be visibly different from an ordinary pass."""
+    items, obs = _hit_items_obs(tmp_path, [True])
+    report = grade(_drop_config(drop=0.05), items, obs, baseline={"other_metric": 0.5})
+    assert report.passed is True
+    assert report.no_baseline_gates == ("recall_at_5",)
+    assert "recall_at_5" not in report.baseline
+
+
+def test_drop_gate_with_explicit_empty_baseline_reports_no_baseline(tmp_path):
+    """Case 3: --no-baseline, an explicit acknowledgement of no history yet.
+
+    It is represented as an empty mapping and collapses into the same
+    'no baseline' handling as case 2, without needing a file at all.
+    """
+    items, obs = _hit_items_obs(tmp_path, [True])
+    report = grade(_drop_config(drop=0.05), items, obs, baseline={})
+    assert report.passed is True
+    assert report.no_baseline_gates == ("recall_at_5",)
+
+
+def test_grade_report_rejects_a_metric_in_both_baseline_and_no_baseline_gates():
+    with pytest.raises(ValueError, match="baseline"):
+        GradeReport(
+            metrics={"m": 1.0},
+            gate_failures=(),
+            verdicts=(),
+            counts={},
+            baseline={"m": 0.9},
+            no_baseline_gates=("m",),
+        )

@@ -1,0 +1,1 @@
+{"ran_at": "2026-08-01T00:00:00+00:00", "passed": true, "n_items": 2, "metrics": {"recall_at_5": 0.95, "route_accuracy": 1.0, "abstention_recall": 1.0}}

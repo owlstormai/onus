@@ -15,6 +15,7 @@ import importlib
 import json
 import sys
 from pathlib import Path
+from typing import Mapping
 
 import onus.graders  # noqa: F401  - registers shipped graders and the tokenizer
 import onus.loaders  # noqa: F401  - registers shipped loaders
@@ -23,7 +24,7 @@ from onus.drive import AnswerFn, drive
 from onus.files import ensure_dir, read_text
 from onus.grade import GradeReport, grade, load_trace
 from onus.registry import get_loader
-from onus.report import gate_badge_payload, write_all
+from onus.report import gate_badge_payload, read_baseline, write_all
 from onus.types import Item, OnusConfigError, OnusError
 
 EXIT_OK, EXIT_GATE_FAILED, EXIT_BROKEN = 0, 1, 2
@@ -69,6 +70,21 @@ def _resolve_answer_fn(path: str) -> AnswerFn:
     return fn
 
 
+def _add_baseline_flags(p: argparse.ArgumentParser) -> None:
+    """`--baseline` and `--no-baseline`, mutually exclusive, shared by `grade`
+    and `run` — both are the entry points that call `grade()`, which is where a
+    `drop` gate with neither supplied raises (case 1 in grade.grade)."""
+    group = p.add_mutually_exclusive_group()
+    group.add_argument(
+        "--baseline", type=Path, default=None,
+        help="history.jsonl to read drop-gate baselines from",
+    )
+    group.add_argument(
+        "--no-baseline", action="store_true",
+        help="acknowledge there is no baseline yet; every drop gate reports 'no baseline'",
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="onus", description="The burden of proof is on the answer.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -83,6 +99,7 @@ def _build_parser() -> argparse.ArgumentParser:
     g.add_argument("--only", type=str, default=None, help="comma-separated item tags")
     g.add_argument("--limit", type=int, default=None, help="max items (smoke runs)")
     g.add_argument("--no-gates", action="store_true", help="report without enforcing; always exit 0")
+    _add_baseline_flags(g)
 
     r = sub.add_parser("run", help="drive the system to produce a trace, then grade it")
     add_common(r)
@@ -91,6 +108,7 @@ def _build_parser() -> argparse.ArgumentParser:
     r.add_argument("--only", type=str, default=None, help="comma-separated item tags")
     r.add_argument("--limit", type=int, default=None, help="max items (smoke runs)")
     r.add_argument("--no-gates", action="store_true", help="report without enforcing; always exit 0")
+    _add_baseline_flags(r)
 
     e = sub.add_parser("explain", help="print one item's verdicts and the values behind them")
     add_common(e)
@@ -104,12 +122,32 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_baseline(args: argparse.Namespace) -> Mapping[str, float] | None:
+    """The `baseline` argument `grade()` expects, from `--baseline`/`--no-baseline`.
+
+    `None` (neither flag given) reaches `grade()` as "no baseline was passed" —
+    case 1, an OnusConfigError if any gate needs it. `--no-baseline` becomes an
+    explicit empty mapping — case 3, collapsing into "no baseline recorded" for
+    every drop gate without requiring a file. `--baseline PATH` reads
+    `history.jsonl` back with `read_baseline`, which itself raises
+    OnusConfigError for a missing or malformed file.
+    """
+    if args.no_baseline:
+        return {}
+    if args.baseline is not None:
+        return read_baseline(args.baseline)
+    return None
+
+
 def _run_grade(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     items = _load_items(config)
     observations = load_trace(args.trace)
     only = tuple(args.only.split(",")) if args.only else None
-    report: GradeReport = grade(config, items, observations, only=only, limit=args.limit)
+    baseline = _resolve_baseline(args)
+    report: GradeReport = grade(
+        config, items, observations, only=only, limit=args.limit, baseline=baseline
+    )
     write_all(report, config, args.out)
     print((Path(args.out) / "summary.md").read_text())
     if args.no_gates:

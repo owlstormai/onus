@@ -104,7 +104,7 @@ def test_duplicate_grader_label_is_rejected(tmp_path):
 
 def test_gate_needs_exactly_one_of_floor_or_zero_tolerance(tmp_path):
     text = BASE.replace("  recall_at_5: {floor: 0.85}", "  recall_at_5: {}")
-    with pytest.raises(OnusConfigError, match="exactly one of 'floor' or 'zero_tolerance'"):
+    with pytest.raises(OnusConfigError, match="exactly one of 'floor', 'zero_tolerance', or 'drop'"):
         load_config(_write(tmp_path, text))
 
 
@@ -336,4 +336,85 @@ def test_positive_on_a_rate_aggregate_is_rejected(tmp_path):
         "  route_accuracy: {from: route_match, aggregate: rate, positive: abstained}\n",
     )
     with pytest.raises(OnusConfigError, match="positive"):
+        load_config(_write(tmp_path, text))
+
+
+# --- drop gates: a third gate kind, comparing against a recorded baseline ----
+
+DROP_BASE = BASE.replace("gates:\n  recall_at_5: {floor: 0.85}\n", "gates:\n  recall_at_5: {drop: 0.02}\n")
+
+
+def test_drop_gate_loads(tmp_path):
+    cfg = load_config(_write(tmp_path, DROP_BASE))
+    gate = cfg.gates[0]
+    assert gate.floor is None
+    assert gate.zero_tolerance is False
+    assert gate.drop == 0.02
+
+
+def test_drop_gate_metrics_property_lists_only_drop_gates(tmp_path):
+    cfg = load_config(_write(tmp_path, DROP_BASE))
+    assert cfg.drop_gate_metrics == ("recall_at_5",)
+
+
+def test_drop_gate_metrics_property_is_empty_without_any_drop_gates(tmp_path):
+    cfg = load_config(_write(tmp_path, BASE))
+    assert cfg.drop_gate_metrics == ()
+
+
+def test_a_gate_cannot_combine_floor_and_drop(tmp_path):
+    text = BASE.replace("  recall_at_5: {floor: 0.85}", "  recall_at_5: {floor: 0.85, drop: 0.02}")
+    with pytest.raises(OnusConfigError, match="exactly one of"):
+        load_config(_write(tmp_path, text))
+
+
+def test_a_gate_cannot_combine_zero_tolerance_and_drop(tmp_path):
+    text = ISOLATION.replace(
+        "  isolation_leaks:\n    zero_tolerance: true\n    positive_control: canary_control_rate\n",
+        "  isolation_leaks:\n    zero_tolerance: true\n    positive_control: canary_control_rate\n"
+        "    drop: 0.02\n",
+    )
+    with pytest.raises(OnusConfigError, match="exactly one of"):
+        load_config(_write(tmp_path, text))
+
+
+def test_a_non_numeric_drop_is_rejected(tmp_path):
+    """A bare ValueError from float() would escape the CLI's OnusError handler,
+    the same reason `floor` is guarded."""
+    text = DROP_BASE.replace("{drop: 0.02}", "{drop: lots}")
+    with pytest.raises(OnusConfigError, match="is not a number"):
+        load_config(_write(tmp_path, text))
+
+
+def test_a_negative_drop_is_rejected(tmp_path):
+    """A negative allowance would silently never fire."""
+    text = DROP_BASE.replace("{drop: 0.02}", "{drop: -0.02}")
+    with pytest.raises(OnusConfigError, match="negative"):
+        load_config(_write(tmp_path, text))
+
+
+def test_a_nan_drop_is_rejected(tmp_path):
+    """YAML 1.1 parses `.nan` as a real float, so float() alone never raises here.
+
+    A NaN drop would make `value < baseline - drop` False for every value --
+    the gate could never fail no matter how far the metric collapsed. Found by
+    deliberately trying to make a drop gate pass vacuously.
+    """
+    text = DROP_BASE.replace("{drop: 0.02}", "{drop: .nan}")
+    with pytest.raises(OnusConfigError, match="not a finite number"):
+        load_config(_write(tmp_path, text))
+
+
+def test_an_infinite_drop_is_rejected(tmp_path):
+    text = DROP_BASE.replace("{drop: 0.02}", "{drop: .inf}")
+    with pytest.raises(OnusConfigError, match="not a finite number"):
+        load_config(_write(tmp_path, text))
+
+
+def test_a_positive_control_on_a_drop_gate_is_rejected(tmp_path):
+    text = DROP_BASE.replace(
+        "  recall_at_5: {drop: 0.02}",
+        "  recall_at_5: {drop: 0.02, positive_control: abstention_recall}",
+    )
+    with pytest.raises(OnusConfigError, match="not a zero-tolerance gate"):
         load_config(_write(tmp_path, text))

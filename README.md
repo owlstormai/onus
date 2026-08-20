@@ -6,19 +6,28 @@ Onus grades a retrieval-augmented generation (RAG) system against a golden set a
 fails a pull request when answer quality regresses.
 
 It is a **regression gate, not a benchmark.** It will not tell you whether a
-recall@5 of 0.85 is respectable for your corpus. Gates are absolute floors you
-commit and defend — `recall_at_5: {floor: 0.85}` fails the build the moment a
-change drops below 0.85, no matter what last week's number was. Every run
-appends a row to `history.jsonl`, so the trend is there to read; Onus does not
-read it for you. See "Not built yet" below for what automatic comparison
-against a previous run would take.
+recall@5 of 0.85 is respectable for your corpus. A `floor` gate is an absolute
+line you commit and defend — `recall_at_5: {floor: 0.85}` fails the build the
+moment a change drops below 0.85, no matter what last week's number was. A
+`drop` gate answers the other question: it says it was 0.87 last week and this
+change made it 0.71. Every run appends a row to `history.jsonl`; pass
+`--baseline history.jsonl` and a `drop` gate reads the last recorded value for
+its metric back out and fails the build if the change lost more than it
+allows:
+
+```
+recall_at_5: 0.710 is 0.160 below the baseline 0.870 (max allowed drop 0.020)
+```
+
+A `drop` gate with no `--baseline` given is a configuration error, not a
+vacuous pass — see "The four rules" below.
 
 It grades the **system**, not the model. Retriever, chunker, prompt, confidence
 gate, and model are one unit under test. When a metric drops, the cause might be a
 new chunk size, a reordered prompt, or a swapped embedding — Onus localises the
 drop to failing items with reasons, so you know where to look.
 
-## The three rules
+## The four rules
 
 **A zero-tolerance gate must declare a positive control.** A gate of the form
 `count == 0` passes when the system does nothing at all. A retriever that silently
@@ -47,6 +56,16 @@ from *unevaluable*, where the item expects something the trace never recorded. T
 second is an integration bug, and Onus exits non-zero naming the item and the
 missing key before printing any metric. A system that stopped abstaining entirely
 must not score 1.0 for abstention precision.
+
+**A `drop` gate with no baseline is a configuration error, not a pass.** `drop`
+asks a question about history — "did this get worse than before" — and an
+invocation that never says where "before" comes from cannot answer it. Treating
+"no baseline" as a pass would be exactly the vacuous green the other three rules
+already refuse: the configuration does not load into a run without either
+`--baseline history.jsonl` or the explicit `--no-baseline` acknowledgement that
+there is no history yet. A baseline that exists but has no recorded value for the
+metric — a genuine first run, or a metric added after the fact — is different: the
+gate cannot fail, but `onus` reports it as `no baseline`, never silently as a pass.
 
 ## What it measures
 
@@ -123,12 +142,20 @@ metrics:
   canary_control_rate:  {from: canary,      aggregate: rate}
 
 gates:
-  recall_at_5:       {floor: 0.85}
+  recall_at_5:       {drop: 0.02}
   abstention_recall: {floor: 1.00}
   pii_leak_count:
     zero_tolerance: true
     positive_control: canary_control_rate
 ```
+
+A gate body carries exactly one of `floor`, `zero_tolerance`, or `drop` — never
+two. `recall_at_5` above uses `drop: 0.02`: it fails only if this run's
+`recall_at_5` is more than 0.02 below the value the *last run that recorded one*
+appended to `history.jsonl` (read with `--baseline`, below), not against an
+absolute line. To gate the same metric both ways — a floor you never cross and a
+drop you never exceed — add a second metric reading from the same grader and gate
+that one too; a single gate cannot carry two kinds.
 
 `pii` and `canary_found` above are labels the trace's `labels` object must carry
 per item — see "The trace schema" below.
@@ -138,11 +165,26 @@ file, so run `onus` from the directory the paths are written relative to, or mak
 them absolute. A path that cannot be read fails with
 `OnusConfigError: … cannot read golden set` and exit code 2.
 
-Then grade it:
+Then grade it. `recall_at_5` above is a `drop` gate, so it needs `--baseline`
+pointing at the `history.jsonl` a previous run appended to:
 
 ```bash
-onus grade --config onus.yaml --trace onus-trace.jsonl --out onus-out/
+onus grade --config onus.yaml --trace onus-trace.jsonl --out onus-out/ \
+  --baseline onus-out/history.jsonl
 ```
+
+On the very first run in a fresh repository there is no `history.jsonl` yet;
+pass `--no-baseline` instead to say so explicitly. Every `drop` gate then reports
+`no baseline` — visibly, in `summary.md` and `results.json` — rather than either
+crashing on a missing file or silently passing:
+
+```bash
+onus grade --config onus.yaml --trace onus-trace.jsonl --out onus-out/ --no-baseline
+```
+
+Omitting both flags when a `drop` gate is configured is a configuration error
+(exit 2), not a pass — see "The four rules" above. `--baseline` and `--no-baseline`
+are mutually exclusive.
 
 Exit code 0 means every gate passed, 1 means a gate failed, and 2 means the harness
 could not judge — a configuration error or a trace missing something an item
@@ -198,6 +240,10 @@ Flags shared by `grade` and `run`:
 - `--only tag1,tag2` — grade only items carrying at least one of these tags
 - `--limit N` — cap the number of items graded, for a fast smoke run
 - `--no-gates` — write the full report but always exit 0, for a dashboard run that should never block
+- `--baseline PATH` — read `drop` gate baselines from a `history.jsonl`; a `drop`
+  gate with neither this nor `--no-baseline` given fails to load the run at all
+- `--no-baseline` — acknowledge there is no history yet; every `drop` gate reports
+  `no baseline` instead of comparing. Mutually exclusive with `--baseline`.
 
 Two extension points, both name-keyed registries a consumer populates before
 calling into Onus:
@@ -220,10 +266,10 @@ calling into Onus:
 
 | file | is |
 |---|---|
-| `results.json` | the full machine-readable report: metrics, gate failures, undefined metrics, system errors, and every verdict |
-| `summary.md` | the human-readable report `onus grade` also prints and CI can post as a step summary — per-metric table, gate verdict, and a failing-items table |
+| `results.json` | the full machine-readable report: metrics, gate failures, undefined metrics, the baseline value and delta behind each `drop` gate, system errors, and every verdict |
+| `summary.md` | the human-readable report `onus grade` also prints and CI can post as a step summary — per-metric table with a `Baseline` column, gate verdict, and a failing-items table |
 | `badges/<metric>.json` | one [shields.io endpoint](https://shields.io/badges/endpoint-badge) JSON payload per gated metric, for a status badge in another README |
-| `history.jsonl` | one line appended per run: timestamp, pass/fail, and every metric value — a trend for you to read; see "Not built yet" |
+| `history.jsonl` | one line appended per run: timestamp, pass/fail, and every metric value. This is what `--baseline history.jsonl` reads back: for each `drop` gate's metric, the value from the *last run that recorded one* — a metric undefined in the most recent run does not erase an earlier value to compare against |
 
 ## Wiring it into CI
 
@@ -232,9 +278,15 @@ calling into Onus:
 - run: uv sync
 - run: uv run pytest -q
 - run: |
-    uv run onus grade --config onus.yaml --trace onus-trace.jsonl --out onus-out/
+    uv run onus grade --config onus.yaml --trace onus-trace.jsonl --out onus-out/ \
+      --baseline onus-out/history.jsonl
     cat onus-out/summary.md >> "$GITHUB_STEP_SUMMARY"
 ```
+
+`onus-out/history.jsonl` has to survive between CI runs for `--baseline` to have
+anything to read — restore it from cache or a previous artifact before this step,
+and save the freshly appended one after. A first CI run with nothing to restore
+should use `--no-baseline` instead, or the `drop` gate above fails to load.
 
 Onus's own `.github/workflows/ci.yml` runs its test suite this way, then grades
 its own bundled fixtures as a smoke test — a library whose entire purpose is
@@ -242,10 +294,6 @@ failing pull requests should not ship without a pull request check of its own.
 
 ## Not built yet
 
-- **Comparing a run against a previous one.** `history.jsonl` records every run,
-  but nothing reads it back — Onus's gates are absolute floors, not "did this get
-  worse than last time." Automatic regression comparison against history is the
-  top intended addition.
 - **Verifying that a gated grader is actually deterministic.** The flag is
   currently trusted. Running each gated grader twice on the same input and comparing
   verdicts would make the second rule observed rather than declared: an honest grader
