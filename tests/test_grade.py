@@ -1,0 +1,175 @@
+import pytest
+
+import onus.graders  # noqa: F401
+from onus.config import Config, GateSpec, MetricSpec
+from onus.grade import grade, load_trace
+from onus.graders.retrieval import RecallAtK
+from onus.types import Item, Unevaluable
+
+
+def test_load_trace_keys_observations_by_item_id(tmp_path):
+    path = tmp_path / "onus-trace.jsonl"
+    path.write_text(
+        '{"item_id": "a", "retrieved_ids": ["x"]}\n'
+        "\n"
+        '{"item_id": "b", "retrieved_ids": []}\n'
+    )
+    obs = load_trace(path)
+    assert set(obs) == {"a", "b"}
+    assert obs["a"].data == {"retrieved_ids": ["x"]}
+
+
+def test_load_trace_rejects_a_line_without_item_id(tmp_path):
+    path = tmp_path / "t.jsonl"
+    path.write_text('{"retrieved_ids": []}\n')
+    with pytest.raises(Unevaluable, match="item_id"):
+        load_trace(path)
+
+
+def test_load_trace_rejects_duplicate_item_ids(tmp_path):
+    path = tmp_path / "t.jsonl"
+    path.write_text('{"item_id": "a"}\n{"item_id": "a"}\n')
+    with pytest.raises(Unevaluable, match="duplicate"):
+        load_trace(path)
+
+
+def _config():
+    return Config(
+        loader="yaml",
+        loader_args={},
+        graders={"doc_recall": RecallAtK(k=5)},
+        metrics=(MetricSpec("recall_at_5", "doc_recall", "mean"),),
+        gates=(GateSpec("recall_at_5", floor=0.75),),
+    )
+
+
+def _obs_map(tmp_path, lines):
+    path = tmp_path / "t.jsonl"
+    path.write_text("".join(lines))
+    return load_trace(path)
+
+
+def test_grade_passes_a_gate_that_is_met(tmp_path):
+    items = [Item(id="a", expect={"doc_ids": ["x"]})]
+    obs = _obs_map(tmp_path, ['{"item_id": "a", "retrieved_ids": ["x"]}\n'])
+    report = grade(_config(), items, obs)
+    assert report.metrics == {"recall_at_5": 1.0}
+    assert report.gate_failures == ()
+    assert report.passed is True
+
+
+def test_grade_fails_a_gate_that_is_missed(tmp_path):
+    items = [Item(id="a", expect={"doc_ids": ["x", "y"]})]
+    obs = _obs_map(tmp_path, ['{"item_id": "a", "retrieved_ids": ["x"]}\n'])
+    report = grade(_config(), items, obs)
+    assert report.metrics["recall_at_5"] == 0.5
+    assert len(report.gate_failures) == 1
+    assert "recall_at_5" in report.gate_failures[0]
+    assert "0.500" in report.gate_failures[0]
+    assert report.passed is False
+
+
+def test_grade_raises_unevaluable_when_an_item_has_no_trace_line(tmp_path):
+    items = [Item(id="a", expect={"doc_ids": ["x"]})]
+    obs = _obs_map(tmp_path, ['{"item_id": "b", "retrieved_ids": ["x"]}\n'])
+    with pytest.raises(Unevaluable) as exc:
+        grade(_config(), items, obs)
+    assert exc.value.item_id == "a"
+
+
+def test_grade_records_a_verdict_per_item_per_grader(tmp_path):
+    items = [Item(id="a", expect={"doc_ids": ["x"]}), Item(id="b", expect={"doc_ids": []})]
+    obs = _obs_map(
+        tmp_path,
+        ['{"item_id": "a", "retrieved_ids": ["x"]}\n', '{"item_id": "b", "retrieved_ids": []}\n'],
+    )
+    report = grade(_config(), items, obs)
+    assert len(report.verdicts) == 2
+    assert report.counts["doc_recall"] == {"pass": 1, "fail": 0, "skip": 1}
+
+
+def test_grade_fails_a_zero_tolerance_gate_on_a_nonzero_count(tmp_path):
+    from onus.graders.counts import ZeroToleranceCount
+
+    config = Config(
+        loader="yaml",
+        loader_args={},
+        graders={
+            "leaks": ZeroToleranceCount(label="foreign_leaks"),
+            "control": ZeroToleranceCount(label="canary_ok", expect_zero=False),
+        },
+        metrics=(
+            MetricSpec("isolation_leaks", "leaks", "sum"),
+            MetricSpec("canary_control_rate", "control", "rate"),
+        ),
+        gates=(
+            GateSpec("isolation_leaks", zero_tolerance=True, positive_control="canary_control_rate"),
+        ),
+    )
+    items = [Item(id="a", expect={})]
+    obs = _obs_map(
+        tmp_path, ['{"item_id": "a", "labels": {"foreign_leaks": 2, "canary_ok": true}}\n']
+    )
+    report = grade(config, items, obs)
+    assert report.metrics["isolation_leaks"] == 2.0
+    assert any("isolation_leaks" in f for f in report.gate_failures)
+
+
+def test_grade_fails_when_the_positive_control_is_not_perfect(tmp_path):
+    """Zero leaks means nothing if the canaries were never findable to begin with."""
+    from onus.graders.counts import ZeroToleranceCount
+
+    config = Config(
+        loader="yaml",
+        loader_args={},
+        graders={
+            "leaks": ZeroToleranceCount(label="foreign_leaks"),
+            "control": ZeroToleranceCount(label="canary_ok", expect_zero=False),
+        },
+        metrics=(
+            MetricSpec("isolation_leaks", "leaks", "sum"),
+            MetricSpec("canary_control_rate", "control", "rate"),
+        ),
+        gates=(
+            GateSpec("isolation_leaks", zero_tolerance=True, positive_control="canary_control_rate"),
+        ),
+    )
+    items = [Item(id="a", expect={})]
+    obs = _obs_map(
+        tmp_path, ['{"item_id": "a", "labels": {"foreign_leaks": 0, "canary_ok": false}}\n']
+    )
+    report = grade(config, items, obs)
+    assert report.metrics["isolation_leaks"] == 0.0
+    assert any("positive control" in f for f in report.gate_failures)
+    assert report.passed is False
+
+
+def test_grade_honours_tag_selection(tmp_path):
+    items = [
+        Item(id="a", expect={"doc_ids": ["x"]}, tags=("retrieval",)),
+        Item(id="b", expect={"doc_ids": ["x"]}, tags=("abstention",)),
+    ]
+    obs = _obs_map(
+        tmp_path,
+        ['{"item_id": "a", "retrieved_ids": ["x"]}\n', '{"item_id": "b", "retrieved_ids": []}\n'],
+    )
+    report = grade(_config(), items, obs, only=("retrieval",))
+    assert report.metrics["recall_at_5"] == 1.0
+    assert len(report.verdicts) == 1
+
+
+def test_grade_honours_limit(tmp_path):
+    items = [Item(id=f"i{n}", expect={"doc_ids": ["x"]}) for n in range(4)]
+    obs = _obs_map(
+        tmp_path, [f'{{"item_id": "i{n}", "retrieved_ids": ["x"]}}\n' for n in range(4)]
+    )
+    report = grade(_config(), items, obs, limit=2)
+    assert len(report.verdicts) == 2
+
+
+def test_grade_records_a_pipeline_error_as_a_failure_not_a_crash(tmp_path):
+    items = [Item(id="a", expect={"doc_ids": ["x"]})]
+    obs = _obs_map(tmp_path, ['{"item_id": "a", "error": "pipeline raised TimeoutError"}\n'])
+    report = grade(_config(), items, obs)
+    assert report.metrics["recall_at_5"] == 0.0
+    assert "TimeoutError" in report.verdicts[0].detail
