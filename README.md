@@ -420,9 +420,9 @@ readable reason far more than it needs nuance.
 
 Every implementation task in this repository was reviewed by an independent agent
 instructed to try to break the code — reproduce a failure, not read the diff and
-nod — and that review found defects a passing test suite did not. No other
-portfolio repository here documents this, and it should. Five of the sharper
-findings:
+nod — and that review found defects a passing test suite did not. Five of the
+sharper ones, because how a thing failed is usually more informative than that it
+works:
 
 - **`doc_ids: policy-42`** — one missing pair of brackets in YAML. Strings are
   iterable, so it graded **per character**, reporting a perfect retrieval as
