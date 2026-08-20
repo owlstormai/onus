@@ -73,11 +73,19 @@ def grade(
     verdicts: list[Verdict] = []
     by_label: dict[str, list[Verdict]] = {label: [] for label in config.graders}
     errors: list[str] = []
+    errored: set[str] = set()
 
     for item in selected:
         obs = observations.get(item.id)
         if obs is None:
-            raise Unevaluable(item.id, "grade", "no trace line for this item")
+            # Unevaluable is deliberately not caught. An empty denominator taints one
+            # metric, so it is collected and the run continues; a trace that failed to
+            # record something an item expected taints every grader reading that item,
+            # and is an integration bug rather than a quality signal — the run stops.
+            raise Unevaluable(
+                item.id, None, None,
+                message=f"item {item.id!r}: the trace recorded no line for this item",
+            )
         recorded_error = obs.data.get("error")
         for label, grader in config.graders.items():
             if recorded_error:
@@ -86,6 +94,7 @@ def grade(
                 verdict = Verdict(grader.name, item.id, 0.0, f"system error: {recorded_error}")
                 if item.id not in errors:
                     errors.append(item.id)
+                errored.add(item.id)
             else:
                 verdict = grader(item, obs)
             verdicts.append(verdict)
@@ -99,6 +108,18 @@ def grade(
     metrics: dict[str, float | None] = {}
     undefined: dict[str, str] = {}
     for spec in config.metrics:
+        # A raw count cannot be trusted when an item behind it never ran. Score-based
+        # aggregations score a crashed item 0.0, which fails the metric conservatively;
+        # `sum` would instead drop it, reporting a clean count for a run that was never
+        # fully measured — the vacuous green this library exists to prevent.
+        if spec.aggregate == "sum" and errored:
+            tainted = sorted(errored)
+            undefined[spec.name] = (
+                f"{len(tainted)} item(s) recorded a system error, so a raw count "
+                f"cannot be trusted: {tainted[:5]}"
+            )
+            metrics[spec.name] = None
+            continue
         try:
             metrics[spec.name] = aggregate(
                 spec.name, spec.aggregate, by_label[spec.source], positive=spec.positive
