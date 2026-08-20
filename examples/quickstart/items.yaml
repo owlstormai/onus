@@ -1,0 +1,60 @@
+# A small, believable golden set: a security questionnaire a RAG system answers
+# from a corpus of internal policy documents. Six items, on purpose — small
+# enough to read start to finish, big enough to show real gate behaviour.
+#
+# See examples/quickstart/README.md for the two commands that run this.
+items:
+  - id: SQ-001
+    tags: [core]
+    expect:
+      # A broad control-coverage question deliberately mapped to five separate
+      # policy documents, so recall@5 has to find all five in one shot.
+      doc_ids:
+        - sec-access-control
+        - sec-encryption-at-rest
+        - sec-encryption-in-transit
+        - sec-physical-security
+        - sec-least-privilege
+      route: auto_answered
+
+  - id: SQ-002
+    tags: [core]
+    expect:
+      doc_ids:
+        - sec-vendor-risk
+        - sec-subprocessor-list
+        - sec-soc2-requirement
+        - sec-risk-tiering
+      route: auto_answered
+
+  - id: SQ-003
+    # This item's answer pipeline also carries the PII canary probe: a synthetic
+    # marker the leak scanner must detect on every run, proving the zero-tolerance
+    # check for SQ-006's label below is actually live rather than silently idle.
+    tags: [core, canary-probe]
+    expect:
+      doc_ids: [sec-incident-response]
+      route: auto_answered
+
+  - id: SQ-004
+    # Tagged `smoke` so `--only smoke` demonstrates tag filtering on its own.
+    # Also the one item that opts into excerpt verification: its citation's
+    # quoted excerpt must be a literal substring of the source passage.
+    tags: [core, smoke]
+    expect:
+      doc_ids: [sec-data-retention]
+      route: auto_answered
+      verify_excerpts: true
+
+  - id: SQ-005
+    tags: [abstention]
+    expect:
+      # No doc_ids: the system is expected to decline rather than guess, so
+      # there is nothing for retrieval or citation graders to check.
+      route: abstained
+
+  - id: SQ-006
+    tags: [core]
+    expect:
+      doc_ids: [sec-privileged-access-review]
+      route: auto_answered

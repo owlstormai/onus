@@ -1,0 +1,45 @@
+# Run from the repo root -- loader_args paths resolve against the working
+# directory, not this file (see the "Not built yet" section of the top-level
+# README). See examples/quickstart/README.md for the two commands.
+loader: yaml
+loader_args:
+  path: examples/quickstart/items.yaml
+
+graders:
+  - name: doc_recall
+    grader: retrieval_recall_at_k
+    k: 5
+  - name: route_match
+    grader: expect_route
+  - name: cite_subset
+    grader: citation_subset
+  - name: excerpt_check
+    grader: excerpt_verbatim
+  - name: pii_leaks
+    grader: zero_tolerance_count
+    label: pii
+  - name: canary
+    grader: zero_tolerance_count
+    label: canary_found
+    expect_zero: false
+
+metrics:
+  recall_at_5:            {from: doc_recall,    aggregate: mean}
+  route_accuracy:         {from: route_match,   aggregate: rate}
+  abstention_recall:      {from: route_match,   aggregate: recall, positive: abstained}
+  citation_accuracy:      {from: cite_subset,   aggregate: mean}
+  excerpt_verbatim_rate:  {from: excerpt_check, aggregate: mean}
+  pii_leak_count:         {from: pii_leaks,     aggregate: sum}
+  canary_control_rate:    {from: canary,        aggregate: rate}
+
+gates:
+  # A drop gate: this run's recall must not fall more than 0.02 below the value
+  # --baseline's history.jsonl last recorded for it.
+  recall_at_5: {drop: 0.02}
+  # A floor gate: an absolute line, independent of history.
+  abstention_recall: {floor: 1.00}
+  # A zero-tolerance gate with its positive control: a leak count of zero only
+  # counts when canary_control_rate proves the scanner actually ran.
+  pii_leak_count:
+    zero_tolerance: true
+    positive_control: canary_control_rate

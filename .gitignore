@@ -2,5 +2,6 @@ __pycache__/
 *.pyc
 .venv/
 onus-out/
+examples/quickstart/onus-out-*/
 .pytest_cache/
 .DS_Store

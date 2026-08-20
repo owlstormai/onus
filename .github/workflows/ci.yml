@@ -25,3 +25,12 @@ jobs:
             --trace tests/fixtures/trace.jsonl \
             --out onus-out/
           cat onus-out/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Smoke test — run the quickstart example's clean trace
+        run: |
+          uv run onus grade \
+            --config examples/quickstart/onus.yaml \
+            --trace examples/quickstart/trace-good.jsonl \
+            --out examples/quickstart/onus-out-good/ \
+            --baseline examples/quickstart/history.jsonl
+          cat examples/quickstart/onus-out-good/summary.md >> "$GITHUB_STEP_SUMMARY"
